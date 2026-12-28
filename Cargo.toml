@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+# Unwinding stays on: a panic in one download must fail only that download.
+panic = "unwind"
+
+[profile.dev]
+# Enough to find a line, at a fraction of the disk space.
+debug = "line-tables-only"
+
+# For looking at the window: `cargo run --profile gui -p multi-streams-app`. Layout and text are too slow
+# to judge without it.
+[profile.gui]
+inherits = "dev"
+
+[profile.gui.package."*"]
+opt-level = 2
+debug = false

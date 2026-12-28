@@ -1,0 +1,174 @@
+//! Checking a link: what it leads to, how long that is, and whether the server serves parts of it.
+
+use std::sync::Arc;
+
+use http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, HeaderValue, RANGE};
+use http::{HeaderMap, StatusCode};
+use multi_streams_net::Connector;
+use multi_streams_types::engine::LinkRequest;
+use multi_streams_types::error::{Error, ErrorKind};
+use multi_streams_types::state::{BrowserContext, Probe, ProbeSource};
+use tokio::time::Instant;
+use url::Url;
+
+use crate::HttpTimings;
+use crate::client::{Client, SendError, parse};
+use crate::filename::file_name_from_response;
+use crate::headers::request_headers;
+use crate::range::{content_length, content_range, is_empty_file};
+use crate::version::{normalize_etag, text, validators};
+
+const MAX_REDIRECTS: usize = 5;
+/// The first bytes asked for. Not only one or two: some hosts answer a range that ends at byte 0 or
+/// 1 with the whole file, though they serve every real part as asked.
+const FIRST: &str = "bytes=0-1023";
+const FIRST_BYTES: u64 = 1024;
+const SECOND: &str = "bytes=1024-2047";
+
+struct Head {
+    status: StatusCode,
+    headers: HeaderMap,
+}
+
+/// Asks for the first bytes and looks at the head of the answer only. Cheaper than the file, and
+/// unlike a HEAD request it shows whether ranges really work.
+async fn head(
+    client: &mut Client,
+    url: &Url,
+    browser: Option<&BrowserContext>,
+    range: Option<&'static str>,
+    deadline: Instant,
+) -> Result<(Head, Option<Result<Url, Error>>), Error> {
+    let mut headers = request_headers(url, browser);
+    if let Some(range) = range {
+        headers.insert(RANGE, HeaderValue::from_static(range));
+    }
+    let answer = client.get(url, headers, deadline).await;
+    let answer = answer.map_err(|error| match error {
+        SendError::TimedOut => no_response(),
+        SendError::NoRoute(error) | SendError::Connection(error) | SendError::Link(error)
+            // The connector was given what was left of the time.
+            if Instant::now() < deadline || !error.is_connection() =>
+        {
+            error
+        }
+        _ => no_response(),
+    })?;
+    let location = answer.location(url);
+    let head = Head {
+        status: answer.status,
+        headers: answer.headers.clone(),
+    };
+    // Its body goes with its connection.
+    Ok((head, location))
+}
+
+fn no_response() -> Error {
+    Error::new(
+        ErrorKind::ConnectionTimedOut,
+        "The server did not respond — check the link and try again",
+    )
+}
+
+pub async fn probe(
+    connector: Arc<dyn Connector>,
+    timings: HttpTimings,
+    link: LinkRequest,
+) -> Result<Probe, Error> {
+    let browser = link.browser.as_ref();
+    let mut client = Client::new(connector, None, timings.probe);
+    // For all redirects together, so that a chain of slow ones can't stretch it.
+    let deadline = Instant::now() + timings.probe;
+    let mut url = parse(&link.url)?;
+    let mut redirects = 0;
+    let first = loop {
+        let mut answer = head(&mut client, &url, browser, Some(FIRST), deadline).await?;
+        if answer.0.status == StatusCode::FORBIDDEN {
+            // Some servers refuse any range like this, and serve the whole file.
+            answer = head(&mut client, &url, browser, None, deadline).await?;
+        }
+        let (first, location) = answer;
+        match location {
+            Some(next) if first.status.is_redirection() => {
+                if redirects == MAX_REDIRECTS {
+                    return Err(Error::other("Too many redirects while checking the link"));
+                }
+                redirects += 1;
+                url = next?;
+            }
+            _ => break first,
+        }
+    };
+
+    let headers = &first.headers;
+    let status = first.status;
+    let empty = status == StatusCode::RANGE_NOT_SATISFIABLE && is_empty_file(headers);
+    if !empty && !status.is_success() {
+        return Err(Error::http_status(status.as_u16()));
+    }
+    let range = content_range(headers);
+    let length = content_length(headers);
+    // A server that serves parts has to answer with one, and with the one asked for. Some name the
+    // end of the file there while sending only what was asked for: then the length says so.
+    let supports_ranges = status == StatusCode::PARTIAL_CONTENT
+        && range.is_some_and(|range| {
+            range.start == 0 && (range.end < FIRST_BYTES || length == Some(FIRST_BYTES))
+        });
+    let total_bytes = if empty {
+        Some(0)
+    } else {
+        let total = range.and_then(|range| range.total);
+        // The length of a part says nothing about the file's.
+        total.or(length.filter(|_| status == StatusCode::OK))
+    };
+    let mut validators = validators(headers);
+    if supports_ranges
+        && total_bytes.is_some_and(|total| total > 2 * FIRST_BYTES)
+        && let Some(etag) = &validators.etag
+    {
+        let deadline = Instant::now() + timings.probe;
+        if etag_is_per_range(&mut client, &url, browser, etag, deadline).await {
+            validators.etag = None;
+        }
+    }
+    let disposition = headers.get(CONTENT_DISPOSITION);
+    let name = file_name_from_response(disposition.map(HeaderValue::as_bytes), url.path());
+    Ok(Probe {
+        requested_url: link.url,
+        final_url: url.into(),
+        supports_ranges,
+        total_bytes,
+        suggested_file_name: name.as_str().to_owned(),
+        content_type: text(headers, CONTENT_TYPE),
+        validators,
+        source: ProbeSource::Http,
+    })
+}
+
+/// Whether each range has an ETag of its own, so that none would ever match the first one's and
+/// every part would be taken for a changed file. Asked again, the first range then keeps its label
+/// while the next has another. Where servers share the load and label the same bytes differently,
+/// the first changes too, and the ETag stays.
+async fn etag_is_per_range(
+    client: &mut Client,
+    url: &Url,
+    browser: Option<&BrowserContext>,
+    first: &str,
+    deadline: Instant,
+) -> bool {
+    let mut etag_of = async |range| {
+        let (head, _) = head(client, url, browser, Some(range), deadline)
+            .await
+            .ok()?;
+        let etag = validators(&head.headers).etag;
+        etag.filter(|_| head.status == StatusCode::PARTIAL_CONTENT)
+    };
+    let Some(again) = etag_of(FIRST).await else {
+        return false;
+    };
+    if normalize_etag(&again) != normalize_etag(first) {
+        return false;
+    }
+    let next = etag_of(SECOND).await;
+    next.is_some_and(|next| normalize_etag(&next) != normalize_etag(first))
+}

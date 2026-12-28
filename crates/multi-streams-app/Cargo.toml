@@ -1,0 +1,47 @@
+[package]
+name = "multi-streams-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "multi-streams"
+path = "src/main.rs"
+
+[[test]]
+name = "app"
+harness = false
+
+[[test]]
+name = "window"
+# GPUI wants the main thread.
+harness = false
+
+[[test]]
+name = "real"
+
+[dependencies]
+gpui = "=0.3.0"
+gpui-kit = "=1.1.0"
+multi-streams-engine = { path = "../multi-streams-engine" }
+multi-streams-store = { path = "../multi-streams-store" }
+multi-streams-types = { path = "../multi-streams-types" }
+multi-streams-windows = { path = "../multi-streams-windows" }
+windows-sys = { version = "=0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+multi-streams-testkit = { path = "../multi-streams-testkit" }
+multi-streams-types = { path = "../multi-streams-types", features = ["fakes"] }
+sha2 = "=0.10.9"

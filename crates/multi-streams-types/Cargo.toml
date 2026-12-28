@@ -1,0 +1,15 @@
+[package]
+name = "multi-streams-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Stand-ins for the traits here. Only for dev-dependencies.
+fakes = []
+
+[dev-dependencies]
+multi-streams-testkit = { path = "../multi-streams-testkit" }

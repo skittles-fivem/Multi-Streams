@@ -1,0 +1,33 @@
+[package]
+name = "multi-streams-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Pretend networks, connections and limits. Only for dev-dependencies.
+fakes = ["multi-streams-types/fakes"]
+
+[dependencies]
+base64 = "=0.22.1"
+multi-streams-types = { path = "../multi-streams-types" }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio = { version = "=1.55.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+webpki-root-certs = "=1.0.12"
+windows-sys = { version = "=0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Cryptography",
+] }
+
+[dev-dependencies]
+multi-streams-testkit = { path = "../multi-streams-testkit" }
+multi-streams-types = { path = "../multi-streams-types", features = ["fakes"] }
+tokio = { version = "=1.55.1", features = ["rt-multi-thread", "test-util"] }
+windows-sys = { version = "=0.101.0", features = ["Win32_System_Threading"] }

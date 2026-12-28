@@ -1,0 +1,36 @@
+[package]
+name = "multi-streams-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# A pretend HTTP engine for the manager's tests. Only for dev-dependencies.
+fakes = ["multi-streams-net/fakes"]
+
+[dependencies]
+base64 = "=0.22.1"
+bytes = "=1.12.2"
+http = "=1.6.0"
+http-body-util = "=0.1.5"
+httpdate = "=1.0.4"
+hyper = { version = "=1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "=0.1.22", features = ["tokio"] }
+percent-encoding = "=2.3.2"
+multi-streams-fsio = { path = "../multi-streams-fsio" }
+multi-streams-net = { path = "../multi-streams-net" }
+multi-streams-transfer = { path = "../multi-streams-transfer" }
+multi-streams-types = { path = "../multi-streams-types" }
+tokio = { version = "=1.55.1", features = ["macros", "rt", "sync", "time"] }
+url = "=2.5.9"
+
+[dev-dependencies]
+hyper = { version = "=1.13.1", features = ["server"] }
+multi-streams-net = { path = "../multi-streams-net", features = ["fakes"] }
+multi-streams-testkit = { path = "../multi-streams-testkit" }
+multi-streams-types = { path = "../multi-streams-types", features = ["fakes"] }
+sha2 = "=0.10.9"
+tokio = { version = "=1.55.1", features = ["io-util", "net", "rt-multi-thread", "test-util"] }

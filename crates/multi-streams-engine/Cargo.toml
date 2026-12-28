@@ -1,0 +1,29 @@
+[package]
+name = "multi-streams-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom = "=0.2.17"
+multi-streams-fsio = { path = "../multi-streams-fsio" }
+multi-streams-ftp = { path = "../multi-streams-ftp" }
+multi-streams-http = { path = "../multi-streams-http" }
+multi-streams-net = { path = "../multi-streams-net" }
+multi-streams-store = { path = "../multi-streams-store" }
+multi-streams-transfer = { path = "../multi-streams-transfer" }
+multi-streams-types = { path = "../multi-streams-types" }
+tokio = { version = "=1.55.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+url = "=2.5.9"
+
+[dev-dependencies]
+multi-streams-ftp = { path = "../multi-streams-ftp", features = ["fakes"] }
+multi-streams-http = { path = "../multi-streams-http", features = ["fakes"] }
+multi-streams-net = { path = "../multi-streams-net", features = ["fakes"] }
+multi-streams-testkit = { path = "../multi-streams-testkit" }
+multi-streams-types = { path = "../multi-streams-types", features = ["fakes"] }
+sha2 = "=0.10.9"
+tokio = { version = "=1.55.1", features = ["io-util", "net", "test-util"] }
