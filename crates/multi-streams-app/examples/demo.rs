@@ -338,6 +338,7 @@ fn main() {
         },
         mailbox: Mailbox::default(),
         set_window: Box::new(|_| {}),
+        quitting: Box::new(|| {}),
         tray: None,
         arguments: Vec::new(),
         show: !hidden,

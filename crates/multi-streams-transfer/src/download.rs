@@ -280,6 +280,16 @@ fn credit(
     gained
 }
 
+/// Brings what the scheduler sees of an attempt up to date.
+fn see(view: &mut AttemptView, counts: &Counts, now: Instant) {
+    let arrived = counts.arrived();
+    if arrived > view.network_received || counts.limit_waiting() {
+        view.quiet_since = now;
+    }
+    view.network_received = arrived;
+    view.write_waiting = counts.write_waiting();
+}
+
 fn median(mut values: Vec<f64>) -> Option<f64> {
     values.sort_by(f64::total_cmp);
     let middle = values.len() / 2;
@@ -526,7 +536,7 @@ impl<L: Links> Downloader<L> {
             }
         }
         for attempt in self.attempts.iter_mut().flat_map(|e| &mut e.attempts) {
-            attempt.started_at = cx.now;
+            (attempt.started_at, attempt.quiet_since) = (cx.now, cx.now);
         }
     }
 
@@ -924,6 +934,20 @@ impl<L: Links> Downloader<L> {
                 }
                 continue;
             }
+            if attempt.counts.limit_waiting() {
+                // It is told to wait. Its answer has begun, so the network works, and if nothing of
+                // it was read yet, its silence only counts from here.
+                self.alive_at.insert(network, cx.now);
+                if let Some(runner) = self.runners.get_mut(&id) {
+                    runner.slow_since = None;
+                }
+                if let Some(view) = self.view_mut(block, id)
+                    && view.network_received == 0
+                {
+                    view.started_at = cx.now;
+                }
+                continue;
+            }
             let primary = view.kind == AttemptKind::Primary;
             let silent = view.network_received == 0
                 && cx.now.saturating_duration_since(view.started_at) >= self.tools.timings.silent
@@ -1090,8 +1114,7 @@ impl<L: Links> Downloader<L> {
             for view in &mut entry.attempts {
                 let runner = self.runners.get(&view.stream);
                 if let Some(attempt) = runner.and_then(|runner| runner.attempt.as_ref()) {
-                    view.network_received = attempt.counts.arrived();
-                    view.write_waiting = attempt.counts.write_waiting();
+                    see(view, &attempt.counts, cx.now);
                 }
             }
         }
@@ -1135,6 +1158,7 @@ impl<L: Links> Downloader<L> {
                 stream: id,
                 network: &network,
                 speed: self.runners[&id].last_speed,
+                is_held_up: self.tools.limits.is_pacing(&network),
             };
             match pick_work(&state, who, cx.now, &policy) {
                 Some(work) => self.begin(id, &network, work, cx),
@@ -1202,6 +1226,7 @@ impl<L: Links> Downloader<L> {
             stream: id,
             network: network.clone(),
             started_at: cx.now,
+            quiet_since: cx.now,
             start,
             end,
             network_received: 0,
@@ -1279,7 +1304,7 @@ impl<L: Links> Downloader<L> {
         // In this order: what is written has arrived.
         let written = attempt.counts.written();
         let arrived = attempt.counts.arrived();
-        let write_waiting = attempt.counts.write_waiting();
+        let counts = attempt.counts.clone();
         let new = arrived - attempt.arrived;
         let landed = written > attempt.written;
         attempt.arrived = arrived;
@@ -1305,8 +1330,7 @@ impl<L: Links> Downloader<L> {
         let Some(view) = self.view_mut(block, id) else {
             return;
         };
-        view.network_received = arrived;
-        view.write_waiting = write_waiting;
+        see(view, &counts, cx.now);
         if !landed {
             return;
         }

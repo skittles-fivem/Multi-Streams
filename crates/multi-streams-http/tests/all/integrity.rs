@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use multi_streams_net::Limits;
 use multi_streams_types::error::ErrorKind;
 use multi_streams_types::state::{BrowserContext, BrowserCookie, Secret, Streams};
 use multi_streams_types::transfer::Stop;
@@ -521,8 +522,8 @@ fn every_part_is_asked_for_with_the_sign_in() {
         assert_eq!(sent["cookie"], "id=s");
         assert_eq!(sent["referer"], page);
         assert_eq!(sent["user-agent"], "Browser/9");
-        // Or the bytes would be of something else than the file.
-        assert!(!sent.contains_key("accept-encoding"));
+        // Or the bytes could be of something else than the file. Left out, any encoding would do.
+        assert_eq!(sent["accept-encoding"], "identity");
     }
 }
 
@@ -678,7 +679,7 @@ fn a_limit_slows_a_download_and_a_pause_does_not_wait_for_it() {
     rig.start();
     rig.run_for(ms(400));
     let held = rig.download.info.bytes_downloaded;
-    // One piece for each stream, and then they wait. The server isn't taken to have stalled.
+    // One piece for each stream at most, and then they wait. The server isn't taken to have stalled.
     assert!(held > 0 && held < MIB, "{held}");
     assert_eq!(rig.retries(), 0);
     let asked = Instant::now();
@@ -689,6 +690,24 @@ fn a_limit_slows_a_download_and_a_pause_does_not_wait_for_it() {
     rig.start();
     rig.finish(&origin.file().content);
     assert_eq!(rig.limits.taken(&network), rig.arrived[&network]);
+}
+
+#[test]
+fn nothing_is_read_while_a_limit_is_overdrawn_not_even_a_first_piece() {
+    let origin = Origin::new(MIB as usize);
+    let mut rig = Rig::new(&origin, Setup::default());
+    let network = "Wi-Fi".into();
+    rig.limits.set_wait(&network, ms(10_000));
+    // Another download has taken it all.
+    rig.limits.take(&network, 1);
+    rig.start();
+    rig.run_for(ms(400));
+    assert_eq!(rig.limits.taken(&network), 1);
+    // Whoever waits for that is neither slow nor stuck.
+    assert_eq!(rig.retries(), 0);
+    rig.limits.set_wait(&network, ms(0));
+    rig.finish(&origin.file().content);
+    assert_eq!(rig.limits.taken(&network), 1 + MIB);
 }
 
 // --- the server's requests ----------------------------------------------------------------------

@@ -28,6 +28,10 @@ pub trait Limits: Send + Sync {
     /// most, then ask again with 0 bytes: a limit may have been raised meanwhile.
     fn take(&self, network: &NetworkId, bytes: u64) -> Duration;
 
+    /// Whether it is a speed limit that sets the pace over a network, now or a moment ago. Then more
+    /// requests bring nothing sooner, and a slow one says nothing about its connection.
+    fn is_pacing(&self, network: &NetworkId) -> bool;
+
     /// Whether a network has used up its data. The manager then stops the network; a worker need
     /// not ask, and bytes under way still count.
     fn limit_reached(&self, network: &NetworkId) -> bool;
@@ -60,12 +64,18 @@ impl State {
     }
 }
 
+/// For how long after the last wait a limit still counts as what sets the pace. It lets go of
+/// everybody for a moment again and again.
+const PACES_FOR: Duration = Duration::from_secs(1);
+
 /// Fills at `rate` bytes a second. Taking more than it holds leaves it in debt, and the debt is the
 /// wait.
 struct Bucket {
     rate: f64,
     holds: f64,
     at: Instant,
+    /// The end of the last wait there was.
+    owes_until: Option<Instant>,
 }
 
 impl Bucket {
@@ -74,6 +84,7 @@ impl Bucket {
             rate: rate.get() as f64,
             holds: 0.0,
             at: now,
+            owes_until: None,
         }
     }
 
@@ -90,7 +101,14 @@ impl Bucket {
         if self.holds >= 0.0 {
             return Duration::ZERO;
         }
-        Duration::try_from_secs_f64(-self.holds / self.rate).unwrap_or(Duration::MAX)
+        let wait = Duration::try_from_secs_f64(-self.holds / self.rate).unwrap_or(Duration::MAX);
+        // It is asked again every second.
+        self.owes_until = Some(now + wait.min(PACES_FOR));
+        wait
+    }
+
+    fn is_pacing(&self, now: Instant) -> bool {
+        self.owes_until.is_some_and(|until| now < until + PACES_FOR)
     }
 
     /// What passed until now passed at the old rate.
@@ -196,6 +214,14 @@ impl Limits for ByteLimits {
         all.max(own).unwrap_or_default()
     }
 
+    fn is_pacing(&self, network: &NetworkId) -> bool {
+        let now = self.clock.now();
+        let state = self.lock();
+        let own = state.speeds.get(network);
+        let mut buckets = state.all.iter().chain(own);
+        buckets.any(|bucket| bucket.is_pacing(now))
+    }
+
     fn limit_reached(&self, network: &NetworkId) -> bool {
         self.lock().is_reached(network)
     }
@@ -257,6 +283,32 @@ mod tests {
         assert_eq!(limits.take(&wifi, 0), millis(1000), "it lost its debt");
         limits.set_speeds(None, BTreeMap::new());
         assert_eq!(limits.take(&wifi, 100), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_limit_sets_the_pace_only_where_somebody_waits_for_it() {
+        let (clock, limits) = limits();
+        let (wifi, phone) = networks();
+        limits.take(&wifi, 1 << 40);
+        assert!(!limits.is_pacing(&wifi), "there is none");
+        let own = BTreeMap::from([(wifi.clone(), rate(1000).unwrap())]);
+        limits.set_speeds(rate(1_000_000), own);
+        clock.advance(millis(1000));
+        limits.take(&phone, 500);
+        limits.take(&wifi, 500);
+        assert!(!limits.is_pacing(&wifi), "slower than it may be");
+        limits.take(&wifi, 1000);
+        assert!(limits.is_pacing(&wifi) && !limits.is_pacing(&phone));
+        // Between two waits too, but not for long.
+        clock.advance(millis(1400));
+        assert!(limits.is_pacing(&wifi));
+        clock.advance(millis(200));
+        assert!(!limits.is_pacing(&wifi));
+        // The one for all counts for each.
+        limits.take(&phone, 2_000_000);
+        assert!(limits.is_pacing(&wifi) && limits.is_pacing(&phone));
+        limits.set_speeds(None, BTreeMap::new());
+        assert!(!limits.is_pacing(&wifi) && !limits.is_pacing(&phone));
     }
 
     #[test]

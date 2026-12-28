@@ -71,12 +71,12 @@ impl Core {
         }
         let info = &mut runtime.download.info;
         info.scheduled = is_scheduled;
-        if let DownloadStatus::Paused { since } | DownloadStatus::Queued { since, .. } = info.status
-        {
+        if let Some(since) = info.stopped_at() {
             let paused = wall.saturating_sub(since).max(0).unsigned_abs();
             info.total_paused_ms = info.total_paused_ms.saturating_add(paused);
         }
         info.status = DownloadStatus::Downloading;
+        info.failed_at = None;
 
         if !info.networks.iter().any(|network| network.is_enabled()) {
             let preferences = &settings.network_preferences;
@@ -217,7 +217,10 @@ impl Core {
         while self.with(id, goes_on) == Some(true) {
             tokio::select! {
                 () = wake.notified() => {}
-                _ = ticks.tick() => self.tick(id),
+                // Both can be due at once, and what was just stopped has no speed any more.
+                _ = ticks.tick() => if self.with(id, goes_on) == Some(true) {
+                    self.tick(id);
+                }
             }
         }
     }
@@ -540,6 +543,7 @@ impl Core {
 
     /// A download can't go on. With `discard` it never can, and its partial file goes.
     pub fn fail_download(self: &Rc<Self>, id: DownloadId, error: Error, discard: bool) {
+        let wall = self.wall();
         let toast = self.with(id, |rt| {
             if !rt.is_downloading() || rt.is_publishing {
                 return None;
@@ -547,10 +551,7 @@ impl Core {
             // Nothing of an upload is on this disk but the user's own file.
             let discard = discard && !rt.is_upload();
             let info = &mut rt.download.info;
-            info.status = DownloadStatus::Failed {
-                error: error.clone(),
-                resumable: !discard,
-            };
+            info.fail(error.clone(), !discard, wall);
             rt.discard = discard;
             rt.paused_in_session = false;
             clear_speeds(&mut rt.download);
@@ -627,11 +628,10 @@ impl Core {
             }
             if let Err(error) = file {
                 core.log(format!("Download {id} can't resume: {error}"));
+                let wall = core.wall();
                 core.with(id, |rt| {
-                    rt.download.info.status = DownloadStatus::Failed {
-                        error: partial_is_unavailable(),
-                        resumable: true,
-                    };
+                    let info = &mut rt.download.info;
+                    info.fail(partial_is_unavailable(), true, wall);
                 });
                 core.push(id);
                 core.save_now(id).await;

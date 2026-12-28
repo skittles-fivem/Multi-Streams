@@ -151,6 +151,10 @@ impl Core {
             network_count: usable.len(),
             max_block_bytes: None,
         });
+        // First, as the blocks of an absurd size take hundreds of megabytes.
+        let folder = request.destination_dir.clone();
+        self.disk(move || ensure_space(&folder, total_bytes))
+            .await?;
         let blocks = plan_blocks(total_bytes, plan.block_size)
             .ok_or_else(|| Error::other("The server gives a size that can’t be right."))?;
 
@@ -189,6 +193,7 @@ impl Core {
             status: DownloadStatus::Paused { since: wall },
             started_at: wall,
             total_paused_ms: 0,
+            failed_at: None,
             scheduled: false,
             networks: networks.collect(),
             speed_history: Default::default(),

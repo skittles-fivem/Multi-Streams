@@ -205,6 +205,7 @@ struct Disk {
     rate: Mutex<Option<u64>>,
     turn: Mutex<()>,
     written: AtomicU64,
+    writes: AtomicU64,
     failure: Mutex<Option<Error>>,
 }
 
@@ -215,6 +216,7 @@ impl Disk {
             rate: Mutex::default(),
             turn: Mutex::default(),
             written: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
             failure: Mutex::default(),
         }
     }
@@ -233,6 +235,7 @@ impl Storage for Disk {
         let from = offset as usize;
         self.data.lock().unwrap()[from..from + data.len()].copy_from_slice(data);
         self.written.fetch_add(data.len() as u64, Ordering::SeqCst);
+        self.writes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -771,4 +774,19 @@ fn what_each_network_and_stream_got_adds_up() {
     // With what went past each part's end: it used the line all the same.
     let sent = rig.memory.sent.load(Ordering::SeqCst);
     assert_eq!(arrived.values().sum::<u64>(), sent);
+}
+
+#[test]
+fn slow_streams_are_not_written_a_crumb_at_a_time() {
+    let mut memory = Memory::new(2 * MIB);
+    // A piece comes every 31 ms.
+    memory.rate = Some(512 * KIB);
+    let setup = Setup {
+        block: MIB,
+        ..Setup::default()
+    };
+    let rig = Rig::complete(memory, setup);
+    let writes = rig.disk.writes.load(Ordering::SeqCst);
+    let pieces = 2 * MIB / PIECE;
+    assert!(writes <= pieces / 2, "{writes} writes for {pieces} pieces");
 }

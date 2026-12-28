@@ -40,6 +40,7 @@ pub use instance::{Instance, Launch};
 pub use links::LinkHandling;
 pub use shell::WindowsShell;
 pub use startup::{STARTED_BY_WINDOWS, StartWithWindows};
+pub use sys::load_only_from_windows;
 pub use tray::Tray;
 pub use zone::LocalZone;
 

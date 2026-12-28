@@ -106,6 +106,7 @@ unsafe extern "system" {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn SetErrorMode(mode: u32) -> u32;
     fn GetCurrentProcess() -> Handle;
     fn GetCurrentProcessId() -> u32;
     fn GetProcessTimes(
@@ -182,6 +183,14 @@ pub fn own_window(title: &str) -> Option<Hwnd> {
     search.found
 }
 
+/// Has this process, and those it starts from now on, fail without a message on the user's desktop.
+pub fn fail_quietly() {
+    const FAIL_CRITICAL_ERRORS: u32 = 1;
+    const NO_FAULT_BOX: u32 = 2;
+    // SAFETY: only a number goes in.
+    unsafe { SetErrorMode(FAIL_CRITICAL_ERRORS | NO_FAULT_BOX) };
+}
+
 /// Tells a copy of the app, which the test started, that the user signs out. False if it has no
 /// window that listens for that.
 pub fn end_session(process: u32) -> bool {
@@ -256,6 +265,8 @@ impl Hwnd {
         const KEEP_SIZE: u32 = 0x0001;
         const KEEP_ORDER: u32 = 0x0004;
         const NO_ACTIVATE: u32 = 0x0010;
+        // The app isn't asked for its smallest size then, which would depend on this screen.
+        const NO_CHANGING: u32 = 0x0400;
         let (w, h) = size.unwrap_or_default();
         let keep = if size.is_none() { KEEP_SIZE } else { 0 };
         // SAFETY: a stale handle just fails.
@@ -267,7 +278,7 @@ impl Hwnd {
                 y,
                 w,
                 h,
-                keep | KEEP_ORDER | NO_ACTIVATE,
+                keep | KEEP_ORDER | NO_ACTIVATE | NO_CHANGING,
             )
         };
     }

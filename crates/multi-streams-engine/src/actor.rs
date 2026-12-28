@@ -1,9 +1,13 @@
 //! The engine's thread: starting it, the line of what it is asked, and ending it.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use multi_streams_ftp::FtpServices;
@@ -33,6 +37,31 @@ use crate::usage::shown;
 /// How long quitting may take, even with a drive that no longer answers. Being cut off is as safe as
 /// being killed, which loses at most what came in since the last save.
 const LONGEST_QUIT: Duration = Duration::from_secs(3);
+
+/// How many are saved at once then. Each waits for the disk several times, which takes many such
+/// requests together in little more time than one.
+const SAVES_AT_ONCE: usize = 32;
+
+/// Does all of `works`, no more than `most` of them at once.
+async fn several<W: Future<Output = ()>>(most: usize, works: impl Iterator<Item = W>) {
+    let mut works = works.fuse();
+    let mut under_way: Vec<Pin<Box<W>>> = Vec::new();
+    poll_fn(|cx| {
+        loop {
+            let free = most.saturating_sub(under_way.len());
+            under_way.extend(works.by_ref().take(free).map(Box::pin));
+            let before = under_way.len();
+            under_way.retain_mut(|work| work.as_mut().poll(cx).is_pending());
+            if under_way.len() == before {
+                return match before {
+                    0 => Poll::Ready(()),
+                    _ => Poll::Pending,
+                };
+            }
+        }
+    })
+    .await;
+}
 
 /// How long workers still at the disk may hold up the end. Quitting has already waited for
 /// everything that matters.
@@ -703,11 +732,14 @@ impl Core {
                 })
                 .collect()
         };
+        let mut were_running = BTreeSet::new();
         for (id, is_scheduled, is_running) in all {
             if is_running {
+                were_running.insert(id);
                 self.pause(id, is_scheduled);
             }
         }
+        self.store.downloads.save_only_changes();
         // A server that has gone silent can hold up what follows until quitting is cut off.
         self.save_last_usage().await;
         // One that is being stopped for good goes on with that at the next launch. It is waited for
@@ -729,11 +761,17 @@ impl Core {
                 }
                 settled.await;
             }
-            let ids: Vec<_> = self.state().downloads.keys().copied().collect();
-            for id in ids {
-                self.save_now(id).await;
+            // First what has come in since the last save, and the data it used. The others are on
+            // the disk already, unless a save of theirs failed or was still to come.
+            let (ran, rest): (Vec<_>, Vec<_>) = {
+                let state = self.state();
+                let ids = state.downloads.keys().copied();
+                ids.partition(|id| were_running.contains(id))
+            };
+            for ids in [ran, rest] {
+                several(SAVES_AT_ONCE, ids.into_iter().map(|id| self.save_now(id))).await;
+                self.save_last_usage().await;
             }
-            self.save_last_usage().await;
         }
         self.parts.shell.keep_awake(false);
         self.log("Quit");

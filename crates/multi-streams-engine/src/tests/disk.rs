@@ -291,3 +291,19 @@ fn a_pause_that_could_not_be_saved_is_saved_later() {
     app.until("no notice", |s| s.notices.is_empty());
     app.quit();
 }
+
+#[test]
+fn an_absurd_size_is_refused_before_anything_is_laid_out_for_it() {
+    let rig = Rig::new();
+    let app = rig.start();
+    // More than any drive has room for, and more than can be laid out in blocks.
+    let mut request = Box::new(rig.request(1));
+    request.total_bytes = 1 << 52;
+    let started = app.send(Command::Start {
+        request,
+        link: None,
+    });
+    let error = started.unwrap_err().to_string();
+    assert!(error.contains("Not enough disk space"), "{error}");
+    app.quit();
+}

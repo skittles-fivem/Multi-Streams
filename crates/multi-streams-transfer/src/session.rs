@@ -115,6 +115,12 @@ impl SharedEnd {
 /// Where a session puts what it reads. The loop's own: it books the bytes with the limits, waits as
 /// they say, writes them, and tells the engine's thread once they are on the disk.
 pub trait Sink: Send {
+    /// Resolves once the first bytes may be read. For a session that opens many connections: if each
+    /// took something before it was told to wait, all of them together would take far too much.
+    fn ready(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
     /// The next bytes. Resolves once there is room for more: silence until then is not the
     /// server's. An error ends the read.
     fn take(&mut self, bytes: Bytes) -> BoxFuture<'_, Result<(), SessionError>>;

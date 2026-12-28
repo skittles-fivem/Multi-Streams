@@ -117,3 +117,47 @@ fn check_folder(rig: &Rig, at: i64) {
 fn a_folder_killed_at_every_step() {
     kill_everywhere(folder, check_folder, 0, 1);
 }
+
+/// Its folder isn't there yet, and what it made of it itself is nothing to ask about.
+#[test]
+fn a_new_folder_killed_at_every_step_is_known_as_its_own() {
+    let make = || {
+        let files = ["a", "sub/b", "sub/c", "d"];
+        let mut rig = Rig::folder(files.map(|file| (file, random(30_000, 21))).into());
+        assert_eq!(rig.details().if_exists, IfExists::Ask);
+        rig.save_now();
+        rig
+    };
+    kill_everywhere(make, check_folder, 0, 1);
+}
+
+/// How long the next run takes after a kill between the first mark's save and the making of the
+/// file on the server.
+fn begins_after_a_mark_alone(software: ServerSoftware) -> Duration {
+    for at in 0..20 {
+        let mut rig = Rig::single(random(20_000, 22));
+        rig.server.is_software(software.clone());
+        rig.timings.missing = [1_000, 1, 1].map(Duration::from_millis);
+        rig.restart();
+        rig.tricks.fuse.store(at, Ordering::SeqCst);
+        assert_eq!(rig.go(), End::Killed);
+        rig.restart();
+        if rig.file().sent_mark == 0 {
+            continue;
+        }
+        assert!(!rig.server.has(&rig.partial()));
+        let began = Instant::now();
+        assert_eq!(rig.go(), End::AllEnded);
+        rig.check_whole("/data/a.pkg");
+        return began.elapsed();
+    }
+    panic!("no mark was ever saved")
+}
+
+#[test]
+fn a_file_that_was_never_made_is_not_waited_for_where_none_is_ever_hidden() {
+    let quick = begins_after_a_mark_alone(ServerSoftware::Ftpsrv);
+    assert!(quick < Duration::from_secs(1), "{quick:?}");
+    let careful = begins_after_a_mark_alone(ServerSoftware::Unknown);
+    assert!(careful >= Duration::from_secs(1), "{careful:?}");
+}

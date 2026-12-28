@@ -13,7 +13,7 @@ use multi_streams_testkit::folder::TestFolder;
 use multi_streams_types::engine::Snapshot;
 use multi_streams_types::fakes::{FakeHashes, check};
 use multi_streams_types::future::BoxFuture;
-use multi_streams_types::remote::ServerAddress;
+use multi_streams_types::remote::{ServerAddress, ServerSoftware};
 use multi_streams_types::state::{Download, DownloadNetwork, DownloadStatus};
 use multi_streams_types::transfer::{EventSink, Outbox, RunId};
 use multi_streams_types::upload::{Checked, FolderProgress, PlannedFile, UploadResult};

@@ -17,7 +17,7 @@ use multi_streams_types::format::file_name_from_path;
 use multi_streams_types::ids::DownloadId;
 use multi_streams_types::upload::{CheckAgain, FileState, Leftover, UploadPlan};
 
-use super::{Form, found, open_form};
+use super::{Form, found, open_form, room_for_parts};
 use crate::actions::Action;
 use crate::desk::{Ask, Desk};
 use crate::item::plain;
@@ -616,6 +616,7 @@ impl Render for Files {
                     this.close(window, cx);
                 }))
         });
+        let extras = usize::from(result.is_some());
         column()
             .gap(px(10.))
             .text_size(look.text)
@@ -632,7 +633,7 @@ impl Render for Files {
                     .tab_stop(true)
                     .on_key_down(cx.listener(Self::key))
                     .relative()
-                    .h(px(320.))
+                    .h(room_for_parts(320., extras, window))
                     .rounded(look.radius)
                     .border_1()
                     .border_color(look.main.line)

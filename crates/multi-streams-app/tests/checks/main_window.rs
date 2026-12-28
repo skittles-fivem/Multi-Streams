@@ -485,6 +485,36 @@ pub async fn nothing_waits_for_the_engine(cx: &mut AsyncApp) -> Outcome {
     rig.close()
 }
 
+pub async fn a_drive_that_cannot_answer_is_not_asked_all_the_time(cx: &mut AsyncApp) -> Outcome {
+    let mut rig = Rig::open(scene::snapshot(), (1280, 840), cx).await?;
+    let asked = |rig: &Rig| {
+        let sent = rig.engine.fake.take_commands();
+        sent.iter()
+            .filter(|one| matches!(one, Command::FreeSpace(_)))
+            .count()
+    };
+    let desk = rig.desk.clone();
+    rig.engine.set_free(None);
+    rig.with(|_, cx| desk.update(cx, |desk, cx| desk.look_for_room(cx)))?;
+    rig.settle().await;
+    check!(rig.desk(|desk| desk.free().is_none()), "it is known");
+    asked(&rig);
+    for number in 0..50 {
+        let mut download = held(&rig, 1)?;
+        download.info.bytes_downloaded += number;
+        tell(&rig, download);
+        rig.sleep(5).await;
+    }
+    let times = asked(&rig);
+    check!(times == 0, "50 updates asked {times} times");
+    // The clock still does, and so does a finished download.
+    rig.engine.set_free(Some(5 << 30));
+    rig.with(|_, cx| desk.update(cx, |desk, cx| desk.look_for_room(cx)))?;
+    rig.settle().await;
+    check!(rig.desk(|desk| desk.free() == Some(5 << 30)), "not known");
+    rig.close()
+}
+
 pub async fn a_gap_in_the_changes_is_mended(cx: &mut AsyncApp) -> Outcome {
     let mut rig = Rig::open(scene::snapshot(), (1280, 840), cx).await?;
     // The window hears of something the engine doesn’t hold, and then a change after a gap: it has to

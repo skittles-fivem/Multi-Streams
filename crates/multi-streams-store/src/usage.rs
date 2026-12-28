@@ -26,12 +26,20 @@ const PERIODS: [DataLimitPeriod; 3] = [
     DataLimitPeriod::Month,
 ];
 
+/// How many past days, weeks and months are kept.
+const MOST_PAST: usize = 4;
+
 /// The bytes counted in the current day, week and month, by local time. Counts every network,
 /// whether or not it has a limit.
+///
+/// The last few periods are kept too. If the clock was wrong for a moment, its period isn't over, and
+/// its count must not start again at 0: the user may pay for what comes in past a limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Usage {
     /// In the order of `PERIODS`.
     periods: [Counted; 3],
+    /// Those in which anything was counted, the last one left at the end.
+    past: [Vec<Counted>; 3],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,22 +64,29 @@ impl Usage {
                 key: data_period_key(period, now, zone),
                 bytes: BTreeMap::new(),
             }),
+            past: Default::default(),
         }
     }
 
-    /// Starts the periods that have changed again at 0. Call it before each use, as the others
-    /// don't look at the time. Returns whether any had.
+    /// Starts the periods that have changed again at 0, or at what was counted if they were left
+    /// only a moment ago. Call it before each use, as the others don't look at the time. Returns
+    /// whether any had changed.
     pub fn roll(&mut self, now: UnixMillis, zone: &dyn TimeZone) -> bool {
         let mut changed = false;
-        for (counted, period) in self.periods.iter_mut().zip(PERIODS) {
+        let periods = self.periods.iter_mut().zip(&mut self.past);
+        for ((counted, past), period) in periods.zip(PERIODS) {
             let key = data_period_key(period, now, zone);
-            if key != counted.key {
-                *counted = Counted {
-                    key,
-                    bytes: BTreeMap::new(),
-                };
-                changed = true;
+            if key == counted.key {
+                continue;
             }
+            let known = past.iter().position(|other| other.key == key);
+            let next = known.map(|at| past.remove(at));
+            let next = next.unwrap_or_else(|| Counted {
+                key,
+                bytes: BTreeMap::new(),
+            });
+            keep(past, std::mem::replace(counted, next));
+            changed = true;
         }
         changed
     }
@@ -96,7 +111,7 @@ impl Usage {
         ids.into_iter()
     }
 
-    /// Adds what was saved in the periods that are still the current ones.
+    /// Adds what was saved, in the current periods and in past ones.
     pub(crate) fn add_saved(&mut self, saved: &Value) {
         let Some(saved) = saved.as_object() else {
             return;
@@ -104,25 +119,43 @@ impl Usage {
         // A newer version's counts are most likely in the same place. Missing them could cost the
         // user money; finding none is no worse than not looking.
         let is_current = saved.count("version") >= Some(VERSION);
-        for (counted, period) in self.periods.iter_mut().zip(PERIODS) {
-            let (key, bytes) = if is_current {
+        let periods = self.periods.iter_mut().zip(&mut self.past);
+        for ((counted, past), period) in periods.zip(PERIODS) {
+            let mut found = Vec::new();
+            if is_current {
                 let entry = saved
                     .object("periods")
                     .and_then(|periods| periods.object(period_name(period)));
-                let key = entry.and_then(|entry| entry.text("key"));
-                (key, entry.and_then(|entry| entry.object("bytes")))
+                let older = entry.and_then(|entry| entry.list("past"));
+                let older = older.unwrap_or_default().iter();
+                let entries = older.filter_map(Value::as_object).chain(entry);
+                found.extend(entries.map(|entry| (entry.text("key"), entry.object("bytes"))));
             } else if period == DataLimitPeriod::Month {
                 // Releases before 2 counted only the month.
-                (saved.text("month"), saved.object("bytes"))
-            } else {
-                continue;
-            };
-            if key != Some(counted.key.as_str()) {
-                continue;
+                found.push((saved.text("month"), saved.object("bytes")));
             }
-            for (network, used) in bytes.into_iter().flatten() {
-                if let Some(used) = count(used) {
-                    counted.add(&NetworkId::from(network.as_str()), used);
+            for (key, bytes) in found {
+                let Some(key) = key else { continue };
+                let mut of_past = None;
+                let counted = if key == counted.key {
+                    &mut *counted
+                } else {
+                    let known = past.iter().position(|other| other.key == key);
+                    of_past.insert(match known {
+                        Some(at) => past.remove(at),
+                        None => Counted {
+                            key: key.to_owned(),
+                            bytes: BTreeMap::new(),
+                        },
+                    })
+                };
+                for (network, used) in bytes.into_iter().flatten() {
+                    if let Some(used) = count(used) {
+                        counted.add(&NetworkId::from(network.as_str()), used);
+                    }
+                }
+                if let Some(of_past) = of_past {
+                    keep(past, of_past);
                 }
             }
         }
@@ -131,14 +164,12 @@ impl Usage {
     fn write(&self) -> Value {
         let periods: Object = PERIODS
             .iter()
-            .zip(&self.periods)
-            .map(|(period, counted)| {
-                let bytes: Object = counted
-                    .bytes
-                    .iter()
-                    .map(|(network, used)| (network.to_string(), (*used).into()))
-                    .collect();
-                let entry = json!({ "key": counted.key, "bytes": bytes });
+            .zip(self.periods.iter().zip(&self.past))
+            .map(|(period, (counted, past))| {
+                let mut entry = counted.write();
+                if !past.is_empty() {
+                    entry["past"] = past.iter().map(Counted::write).collect();
+                }
                 (period_name(*period).to_owned(), entry)
             })
             .collect();
@@ -146,7 +177,25 @@ impl Usage {
     }
 }
 
+/// Keeps a period that is over, or seems to be.
+fn keep(past: &mut Vec<Counted>, counted: Counted) {
+    if counted.bytes.is_empty() {
+        return;
+    }
+    past.push(counted);
+    let too_many = past.len().saturating_sub(MOST_PAST);
+    past.drain(..too_many);
+}
+
 impl Counted {
+    fn write(&self) -> Value {
+        let bytes = self.bytes.iter();
+        let bytes: Object = bytes
+            .map(|(network, used)| (network.to_string(), (*used).into()))
+            .collect();
+        json!({ "key": self.key, "bytes": bytes })
+    }
+
     fn add(&mut self, network: &NetworkId, bytes: u64) {
         // More than can be read back would be dropped, and the count start again at 0.
         let add = |used: u64| used.saturating_add(bytes).min(LARGEST_SAVED);
@@ -178,7 +227,7 @@ impl UsageStore {
         }
     }
 
-    /// What was counted in the current periods. If the file can't be read just now, that is
+    /// What was counted. If the file can't be read just now, that is
     /// nothing, and the first save adds what the file has.
     pub fn load(&self, now: UnixMillis, zone: &dyn TimeZone) -> Loaded<Usage> {
         let mut usage = Usage::new(now, zone);

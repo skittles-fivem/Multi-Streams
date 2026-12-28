@@ -60,6 +60,16 @@ pub trait RemoteFile: Send {
         path: &'a RemotePath,
     ) -> BoxFuture<'a, Result<Option<RemoteInfo>, SessionError>>;
 
+    /// Whether nothing has a name that a new file is to get. It may go by what was seen in the folder
+    /// a few seconds ago, where the server doesn't say. So it is no proof for anything that would do
+    /// harm if it were wrong: [`Self::rename`] looks for itself.
+    fn is_free<'a>(
+        &'a mut self,
+        path: &'a RemotePath,
+    ) -> BoxFuture<'a, Result<bool, SessionError>> {
+        Box::pin(async move { Ok(self.stat(path).await?.is_none()) })
+    }
+
     /// Writes what `data` gives, from `how` on, until it has no more. Then waits for the server's
     /// last word on it. An error leaves on the server whatever had arrived: [`Source::sent`] said
     /// how far that may be.

@@ -2,7 +2,9 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use http::header::{AUTHORIZATION, COOKIE, HOST, HeaderMap, HeaderValue, REFERER, USER_AGENT};
+use http::header::{
+    ACCEPT_ENCODING, AUTHORIZATION, COOKIE, HOST, HeaderMap, HeaderValue, REFERER, USER_AGENT,
+};
 use multi_streams_types::state::{BrowserContext, BrowserCookie};
 use percent_encoding::percent_decode_str;
 use url::{Host, Url};
@@ -24,6 +26,8 @@ pub fn request_headers(url: &Url, browser: Option<&BrowserContext>) -> HeaderMap
         }
     };
     add(HOST, &host(url), false);
+    // Without it a server may pack the file on its way, and what is saved would be something else.
+    add(ACCEPT_ENCODING, "identity", false);
     let agent = browser.and_then(|browser| browser.user_agent.as_deref());
     add(USER_AGENT, agent.unwrap_or(OWN_USER_AGENT), false);
     if let Some(token) = basic(url) {

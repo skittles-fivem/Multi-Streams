@@ -381,7 +381,17 @@ impl Limits for FakeLimits {
         let mut limits = lock(&self.0);
         let limit = limits.entry(network.clone()).or_default();
         limit.taken += bytes;
-        limit.wait
+        // Nobody waits before something was taken.
+        match limit.taken {
+            0 => Duration::ZERO,
+            _ => limit.wait,
+        }
+    }
+
+    fn is_pacing(&self, network: &NetworkId) -> bool {
+        let limits = lock(&self.0);
+        let limit = limits.get(network);
+        limit.is_some_and(|limit| limit.taken > 0 && !limit.wait.is_zero())
     }
 
     fn limit_reached(&self, network: &NetworkId) -> bool {

@@ -34,7 +34,7 @@ use multi_streams_types::state::{
 };
 
 use super::servers::ServersPage;
-use super::{Form, found, labelled, open_form};
+use super::{Form, found, labelled, open_form, room_for_parts};
 use crate::desk::{Desk, Entry, Registration, is_empty};
 use crate::item::plain;
 use crate::look::{Design, Look};
@@ -1225,6 +1225,12 @@ impl Form for SettingsForm {
         if self.busy || self.trouble(cx).is_some() {
             return;
         }
+        // It would be lost with the rest of the form, and can't be seen from another page.
+        if self.servers.read(cx).has_unsaved(cx) {
+            self.turn_to(Page::Servers, cx);
+            self.servers.update(cx, |servers, cx| servers.remind(cx));
+            return;
+        }
         let patch = self.patch(cx);
         if is_empty(&patch) {
             self.close(window, cx);
@@ -1269,6 +1275,8 @@ impl Render for SettingsForm {
             },
         };
         let trouble = self.trouble(cx);
+        let extras = [self.said.is_some(), trouble.is_some(), self.error.is_some()];
+        let extras = extras.into_iter().filter(|there| *there).count();
         let edits_server = self.page == Page::Servers && self.servers.read(cx).is_editing();
         let cancel = Button::new("cancel")
             .label("Cancel")
@@ -1296,7 +1304,7 @@ impl Render for SettingsForm {
                 div()
                     .flex()
                     .gap(px(18.))
-                    .h(px(380.))
+                    .h(room_for_parts(380., extras, window))
                     .child(self.navigation(&look, window, cx))
                     .child(
                         scroller_as("settings-page", Role::TabPanel, "Settings")

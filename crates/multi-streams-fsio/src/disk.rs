@@ -178,6 +178,15 @@ pub fn remove_mark(path: &Path) {
     let _ = fs::remove_file(mark_at(path));
 }
 
+/// Has Windows treat the file as one from the internet, as browsers do: it then checks a program
+/// before it runs, and opens documents protected. Best effort, as not every drive can keep it.
+pub fn mark_as_downloaded(path: &Path) {
+    let mut path = path.as_os_str().to_owned();
+    path.push(":Zone.Identifier");
+    // Without where it came from, which can hold a login.
+    let _ = fs::write(path, "[ZoneTransfer]\r\nZoneId=3\r\n");
+}
+
 /// Keeps every other copy of the app, and the rest of this one, from opening the same download
 /// until the result is dropped.
 pub fn hold_alone(identity: &FileIdentity) -> io::Result<OwnedHandle> {

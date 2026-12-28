@@ -11,6 +11,7 @@ use multi_streams_types::remote::RemotePath;
 use multi_streams_types::transfer::{AttemptId, Worker};
 use multi_streams_types::upload::{QuestionKind, WaitReason};
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use super::job::Job;
@@ -197,6 +198,19 @@ impl Lane {
         answer.map_err(Halt::Lost)
     }
 
+    /// Whether a new file can have this name. See [`RemoteFile::is_free`].
+    ///
+    /// [`RemoteFile::is_free`]: crate::remote::RemoteFile::is_free
+    pub async fn is_free(&mut self, path: &RemotePath) -> Result<bool, Halt> {
+        let (watch, stall) = (self.watch.clone(), self.tools.timings.stall);
+        let answer = timeout(stall, self.open()?.session.is_free(path));
+        let answer = watch
+            .unless(answer)
+            .await?
+            .unwrap_or_else(|_| Err(silent()));
+        answer.map_err(Halt::Lost)
+    }
+
     /// There is progress: failures so far don't count any more.
     pub fn moved(&mut self) {
         self.patience = Patience::default();
@@ -314,6 +328,13 @@ impl Lane {
                 && let Some(name) = top.name().cloned()
             {
                 return Err(Halt::Ask(QuestionKind::FolderTaken { name }));
+            }
+            let (saved, answer) = oneshot::channel();
+            self.say(Said::FolderIsFree { saved });
+            match answer.await {
+                Ok(result) => result.map_err(Halt::FailAll)?,
+                // The run is over.
+                Err(_) => return Err(Halt::Off(Break::Stop)),
             }
             *ask = None;
         }

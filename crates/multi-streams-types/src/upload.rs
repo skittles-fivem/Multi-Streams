@@ -355,6 +355,9 @@ pub struct FolderProgress {
     pub done_bytes: u64,
     /// The done ones whose result isn't [settled](UploadResult::is_settled).
     pub unsettled: u32,
+    /// The folder on the server may be used: there was none before this upload, or the user said
+    /// so. Saved before it is made there.
+    pub is_ours: bool,
 }
 
 // --- what is kept -------------------------------------------------------------------------------

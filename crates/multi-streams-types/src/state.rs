@@ -671,6 +671,8 @@ pub struct DownloadInfo {
     /// Time spent paused or queued up to its last start, in milliseconds. A pause still going on
     /// isn't in it yet (see [`DownloadStatus`]).
     pub total_paused_ms: u64,
+    /// When it stopped, if it failed: see [`Self::stopped_at`].
+    pub failed_at: Option<UnixMillis>,
     /// The schedule runs it: paused by the schedule, it starts again by itself, also after the app
     /// restarts. Pausing it by hand takes it out.
     pub scheduled: bool,
@@ -701,6 +703,7 @@ impl fmt::Debug for DownloadInfo {
             status,
             started_at,
             total_paused_ms,
+            failed_at,
             scheduled,
             networks,
             speed_history,
@@ -720,6 +723,7 @@ impl fmt::Debug for DownloadInfo {
             .field("status", status)
             .field("started_at", started_at)
             .field("total_paused_ms", total_paused_ms)
+            .field("failed_at", failed_at)
             .field("scheduled", scheduled)
             .field("networks", networks)
             .field("speed_history", speed_history)
@@ -735,6 +739,22 @@ impl DownloadInfo {
     /// Its entry for a network, if it has one.
     pub fn network(&self, id: &NetworkId) -> Option<&DownloadNetwork> {
         self.networks.iter().find(|network| network.id == *id)
+    }
+
+    /// Since when it hasn't been running, if it can go on: from then on no time is spent
+    /// downloading.
+    pub fn stopped_at(&self) -> Option<UnixMillis> {
+        match self.status {
+            DownloadStatus::Paused { since } | DownloadStatus::Queued { since, .. } => Some(since),
+            DownloadStatus::Failed { .. } => self.failed_at,
+            _ => None,
+        }
+    }
+
+    /// It failed, at `now` if it was still running.
+    pub fn fail(&mut self, error: Error, resumable: bool, now: UnixMillis) {
+        self.failed_at = self.stopped_at().or(Some(now));
+        self.status = DownloadStatus::Failed { error, resumable };
     }
 }
 
@@ -1856,6 +1876,7 @@ mod tests {
             status: DownloadStatus::Downloading,
             started_at: 0,
             total_paused_ms: 0,
+            failed_at: None,
             scheduled: false,
             networks: Vec::new(),
             speed_history: BTreeMap::new(),

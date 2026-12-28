@@ -17,7 +17,18 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 
+use windows_sys::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+
+/// The first thing a program does. A library that is asked for by its bare name while it runs then
+/// comes from Windows only, and never from the program's folder, where a download may have the name.
+/// One asked for by its full path, such as a graphics driver's, is still found.
+pub fn load_only_from_windows() {
+    // SAFETY: only a number goes in. If it fails, all stays as it was.
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+}
 
 /// Text as Windows takes it, with the zero at its end. A zero inside would cut it short, and so
 /// make it name something else: that is an error.

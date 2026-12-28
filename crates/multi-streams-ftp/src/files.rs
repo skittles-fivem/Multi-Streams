@@ -18,6 +18,7 @@ use tokio::time::timeout;
 
 use crate::command::Command;
 use crate::control::Lost;
+use crate::folders::Sure;
 use crate::memory::{Reads, Unanswered};
 use crate::refusal::{At, broken, crowded, forbids_resume, no, silent};
 use crate::reply::Reply;
@@ -111,9 +112,9 @@ impl FtpSession {
             WriteMode::GoOn { from: 0 } => return Err(self.cannot_resume()),
             WriteMode::GoOn { from } => from,
             WriteMode::Create => {
-                // STOR would empty it without a word. It was looked for a moment ago, but that costs
-                // little, and a file that is lost costs much.
-                if self.look(path).await?.is_some() {
+                // STOR would empty it without a word. It was looked for a moment ago, but to ask again
+                // costs little, and a file that is lost costs much.
+                if self.look_for(path, Sure::Lately).await?.is_some() {
                     let text = format!("{path} is on {} already.", self.host());
                     return Err(no(ErrorKind::RemoteExists, text));
                 }
@@ -222,6 +223,7 @@ impl FtpSession {
             appends,
         };
         self.readable = None;
+        self.puts(path);
         let begun = self.start(command).await;
         let reply = match begun {
             Ok(reply) => reply,
@@ -728,6 +730,7 @@ impl FtpSession {
             from: from.clone(),
             at: now,
         });
+        self.puts(to);
         let reply = self.ask(Command::Rnto(to)).await?;
         *name = None;
         match reply.is_ok() {
@@ -801,6 +804,17 @@ impl RemoteFile for FtpSession {
             self.begin()?;
             let found = self.stat_at(path).await;
             self.end(found)
+        })
+    }
+
+    fn is_free<'a>(
+        &'a mut self,
+        path: &'a RemotePath,
+    ) -> BoxFuture<'a, Result<bool, SessionError>> {
+        Box::pin(async move {
+            self.begin()?;
+            let found = self.look_for(path, Sure::Lately).await;
+            self.end(found.map(|found| found.is_none()))
         })
     }
 

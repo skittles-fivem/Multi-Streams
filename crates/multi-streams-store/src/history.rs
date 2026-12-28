@@ -18,7 +18,8 @@ use crate::Loaded;
 use crate::disk::Disk;
 use crate::json::{Fields, Object, put};
 use crate::json_file::{JsonFile, KeepCopy, Limits, Next, Shape, cost};
-use crate::record;
+use crate::secret::SecretStore;
+use crate::{links, record};
 
 /// The oldest beyond this many are dropped.
 const MAX_ENTRIES: usize = 500;
@@ -28,10 +29,11 @@ const LOOKUPS: usize = 16;
 
 pub struct HistoryStore {
     file: JsonFile,
+    secrets: Arc<dyn SecretStore>,
 }
 
 impl HistoryStore {
-    pub(crate) fn new(folder: &Path, disk: Arc<dyn Disk>) -> Self {
+    pub(crate) fn new(folder: &Path, secrets: Arc<dyn SecretStore>, disk: Arc<dyn Disk>) -> Self {
         Self {
             file: JsonFile::new(
                 folder.join("history.json"),
@@ -39,53 +41,95 @@ impl HistoryStore {
                 Limits::HISTORY,
                 disk,
             ),
+            secrets,
         }
     }
 
     /// Every finished download, newest first, each with whether its file is gone.
     pub fn list(&self) -> Loaded<Vec<FinishedDownload>> {
-        let mut found = self.entries();
-        let each = found.value.len().div_ceil(LOOKUPS).max(1);
+        let (value, notice) = self.file.load();
+        let mut found: Vec<_> = (list(value.as_ref()).iter())
+            .filter_map(|entry| Some((entry, read(entry)?)))
+            .collect();
+        let each = found.len().div_ceil(LOOKUPS).max(1);
         thread::scope(|scope| {
-            for entries in found.value.chunks_mut(each) {
-                scope.spawn(|| entries.iter_mut().for_each(look_for_file));
+            for entries in found.chunks_mut(each) {
+                scope.spawn(|| {
+                    for (saved, entry) in entries {
+                        self.open_links(saved, entry);
+                        look_for_file(entry);
+                    }
+                });
             }
         });
-        found
+        Loaded {
+            value: found.into_iter().map(|(_, entry)| entry).collect(),
+            notice,
+        }
     }
 
     /// Which there are, without looking for any file.
     pub fn ids(&self) -> Loaded<BTreeSet<DownloadId>> {
-        let Loaded { value, notice } = self.entries();
+        let (value, notice) = self.file.load();
+        let entries = read_all(value.as_ref());
         Loaded {
-            value: value.iter().map(|entry| entry.info.id).collect(),
+            value: entries.iter().map(|entry| entry.info.id).collect(),
             notice,
         }
     }
 
     /// One finished download, looking for its file alone.
     pub fn find(&self, id: DownloadId) -> Loaded<Option<FinishedDownload>> {
-        let Loaded { value, notice } = self.entries();
-        let mut entry = value.into_iter().find(|entry| entry.info.id == id);
-        entry.iter_mut().for_each(look_for_file);
+        let (value, notice) = self.file.load();
+        let mut with_id = (list(value.as_ref()).iter()).filter(|entry| id_of(entry) == Some(id));
+        let found = with_id.find_map(|saved| {
+            let mut entry = read(saved)?;
+            self.open_links(saved, &mut entry);
+            look_for_file(&mut entry);
+            Some(entry)
+        });
         Loaded {
-            value: entry,
+            value: found,
             notice,
         }
     }
 
-    fn entries(&self) -> Loaded<Vec<FinishedDownload>> {
-        let (value, notice) = self.file.load();
-        Loaded {
-            value: read_all(value.as_ref()),
-            notice,
+    /// Puts the whole links back in what was read from `saved`. They stay cut if that can't be done:
+    /// the entry is still of use without.
+    fn open_links(&self, saved: &Value, entry: &mut FinishedDownload) {
+        let opened = (saved.as_object())
+            .and_then(|saved| links::open(saved, links::ENTRY, &*self.secrets))
+            .and_then(|opened| read(&opened.record.into()));
+        if let Some(opened) = opened {
+            *entry = opened;
+        }
+    }
+
+    /// Links that an earlier version left readable are sealed, unless that would lose them.
+    fn seal_links(&self, entry: &mut Value) {
+        let Some(saved) = entry.as_object_mut() else {
+            return;
+        };
+        // Most have nothing secret, and this looks at all of them at every change.
+        if links::is_sealed(saved) || !links::has_secret(saved, links::ENTRY) {
+            return;
+        }
+        let mut sealed = saved.clone();
+        links::seal(&mut sealed, links::ENTRY, &*self.secrets);
+        let is_lost =
+            links::open(&sealed, links::ENTRY, &*self.secrets).is_some_and(|opened| opened.is_cut);
+        if !is_lost {
+            *saved = sealed;
         }
     }
 
     /// Puts a download first, in place of any entry with its id. Forget its manifest only once
     /// this has succeeded.
     pub fn add(&self, download: &FinishedDownload) -> Result<(), Error> {
-        let entry = write(download)?;
+        let mut entry = write(download)?;
+        if let Value::Object(entry) = &mut entry {
+            links::seal(entry, links::ENTRY, &*self.secrets);
+        }
         self.change(|entries| {
             entries.retain(|other| id_of(other) != Some(download.info.id));
             entries.insert(0, entry);
@@ -116,6 +160,9 @@ impl HistoryStore {
             let keep_copy = entries.len() < all.len();
             let before = entries.clone();
             change(&mut entries);
+            // Those of a newer version are left as they are.
+            let known = entries.iter_mut().filter(|entry| !is_newer(entry));
+            known.for_each(|entry| self.seal_links(entry));
             keep_what_fits(&mut entries);
             if entries == before && !keep_copy {
                 return Ok(None);

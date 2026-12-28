@@ -149,18 +149,23 @@ pub struct Listing {
     pub rows: Vec<Row>,
     /// How many each group has, whatever the filter and the search leave out.
     counts: [usize; 5],
+    /// Of those shown, whether there are downloads and whether there are uploads.
+    kinds: [(bool, bool); 5],
 }
 
 impl Listing {
     pub fn new(state: &Snapshot, filter: Filter, search: &SearchQuery) -> Self {
         let mut groups: [Vec<(i64, Row)>; 5] = Default::default();
         let mut counts = [0; 5];
+        let mut kinds = [(false, false); 5];
         let mut add = |group: Group, order: i64, row: Row, item: Item<'_>| {
             counts[group as usize] += 1;
             let info = item.info();
             if filter.includes(group)
                 && (search.is_empty() || search.matches(&info.file_name, &info.url))
             {
+                let (downloads, uploads) = &mut kinds[group as usize];
+                *(if item.is_upload() { uploads } else { downloads }) = true;
                 groups[group as usize].push((order, row));
             }
         };
@@ -186,7 +191,16 @@ impl Listing {
                 rows.extend(held.into_iter().map(|(_, row)| row));
             }
         }
-        Self { rows, counts }
+        Self {
+            rows,
+            counts,
+            kinds,
+        }
+    }
+
+    /// Whether the rows of a group have downloads among them, and whether uploads.
+    pub fn kinds_in(&self, group: Group) -> (bool, bool) {
+        self.kinds[group as usize]
     }
 
     pub fn count(&self, filter: Filter) -> usize {
@@ -315,6 +329,36 @@ mod tests {
 
     fn shown(listing: &Listing) -> Vec<DownloadId> {
         listing.ids().collect()
+    }
+
+    #[test]
+    fn a_group_knows_what_is_shown_of_it() {
+        use multi_streams_types::protocol::Direction;
+        let mut state = state();
+        // The second that runs is an upload.
+        state.downloads[6].info.direction = Direction::Upload;
+        let kinds = |search: &str, filter| {
+            let listing = Listing::new(&state, filter, &SearchQuery::new(search));
+            Group::ALL.map(|group| {
+                let of = listing.ids_in(group).map(|id| {
+                    let past = state.history.iter().find(|past| past.info.id == id);
+                    match state.download(id) {
+                        Some(held) => Item::Live(held).is_upload(),
+                        None => Item::Past(past.unwrap()).is_upload(),
+                    }
+                });
+                let of: Vec<bool> = of.collect();
+                let expected = (of.contains(&false), of.contains(&true));
+                assert_eq!(listing.kinds_in(group), expected, "{group:?}");
+                expected
+            })
+        };
+        assert_eq!(kinds("", Filter::All)[0], (true, true));
+        assert_eq!(kinds("", Filter::Finished)[0], (false, false));
+        assert_eq!(
+            kinds("nothing has this name", Filter::All),
+            [(false, false); 5]
+        );
     }
 
     #[test]

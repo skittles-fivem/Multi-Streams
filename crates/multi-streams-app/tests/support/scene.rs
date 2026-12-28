@@ -439,6 +439,7 @@ pub fn with_uploads() -> Snapshot {
         failed: 3,
         done_bytes: 1_000_000,
         unsettled: 0,
+        is_ours: true,
     });
     state.downloads.extend([
         uploading(31, "game-part-1.pkg", 0.43),

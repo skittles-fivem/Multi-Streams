@@ -2,6 +2,11 @@
 
 A Windows download and upload manager written entirely in Rust, window included.
 
+## Download
+
+Get `multi-streams.exe` from the [Releases page](https://github.com/skittles-fivem/Multi-Streams/releases/latest).
+Nothing gets installed.
+
 ## What it does
 
 **Downloads from the web**

@@ -141,13 +141,12 @@ impl Core {
                 }
                 Err(error) => {
                     core.log(format!("Download {id} could not be removed: {error}"));
+                    let wall = core.wall();
                     core.with(id, |rt| {
                         rt.cancel = None;
                         rt.discard = false;
-                        rt.download.info.status = DownloadStatus::Failed {
-                            error: error.clone(),
-                            resumable: has_file,
-                        };
+                        let info = &mut rt.download.info;
+                        info.fail(error.clone(), has_file, wall);
                     });
                     core.push(id);
                     core.save_now(id).await;

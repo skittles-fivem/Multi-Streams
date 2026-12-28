@@ -410,6 +410,11 @@ pub enum Said {
         by: Option<NetworkId>,
         saved: Option<oneshot::Sender<Result<(), Error>>>,
     },
+    /// The folder that is sent isn't there yet, so what is made there is ours. It has to be on the
+    /// disk before anything is made.
+    FolderIsFree {
+        saved: oneshot::Sender<Result<(), Error>>,
+    },
     /// More was sent: see [`Counts`].
     Sent,
     Connected {

@@ -26,7 +26,7 @@ use multi_streams_types::state::{
     Streams, Transfer,
 };
 use multi_streams_windows::{LocalZone, STARTED_BY_WINDOWS};
-use support::win::end_session;
+use support::win::{end_session, fail_quietly};
 
 const MIB: u64 = 1 << 20;
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -508,6 +508,70 @@ fn the_program_goes_on_after_a_kill_and_after_the_end_of_the_session() {
     run.quit();
 }
 
+/// A download can have the name of a library of Windows, and the program can be started from the
+/// folder with the downloads. A file that is no library at all stops it if it is as much as tried.
+#[test]
+fn a_file_beside_the_program_is_never_taken_for_a_library_of_windows() {
+    let _alone = alone();
+    fail_quietly();
+    let folder = TestFolder::new();
+    let copy = folder.join("multi-streams.exe");
+    std::fs::copy(program(folder.path()).get_program(), &copy).unwrap();
+    for name in [
+        "bcrypt",
+        "combase",
+        "cryptbase",
+        "cryptnet",
+        "cryptsp",
+        "d3d11",
+        "d3dcompiler_47",
+        "dcomp",
+        "devobj",
+        "directmanipulation",
+        "dwmapi",
+        "dwrite",
+        "dxcore",
+        "dxgi",
+        "icu",
+        "icuuc",
+        "iphlpapi",
+        "kernel.appcore",
+        "microsoft.internal.warppal",
+        "msimg32",
+        "ntmarta",
+        "powrprof",
+        "profapi",
+        "propsys",
+        "rsaenh",
+        "sxs",
+        "textshaping",
+        "uiautomationcore",
+        "umpdc",
+        "userenv",
+        "uxtheme",
+        "vcruntime140",
+        "version",
+        "winmm",
+        "wldp",
+        "wtsapi32",
+    ] {
+        std::fs::write(folder.join(&format!("{name}.dll")), "not a library").unwrap();
+    }
+    let mut beside = Program::new(copy);
+    beside.args(program(folder.path()).get_args());
+    let mut running = Running(beside.stdout(Stdio::null()).spawn().unwrap());
+    let began = Instant::now();
+    while !end_session(running.0.id()) {
+        assert_eq!(running.0.try_wait().unwrap(), None, "it didn't start");
+        assert!(began.elapsed() < PATIENCE, "it never listened");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        running.ended().is_some_and(|code| code == 0),
+        "it didn't quit"
+    );
+}
+
 /// What was running goes on when the program starts, without anyone pressing anything.
 fn going_on_by_itself() -> SettingsPatch {
     SettingsPatch {
@@ -542,6 +606,11 @@ impl Running {
     /// As Windows does when the user signs out. What it ended with, if it did in time.
     fn end(&mut self) -> Option<i32> {
         assert!(end_session(self.0.id()), "nobody listens");
+        self.ended()
+    }
+
+    /// What it ended with, if it does soon.
+    fn ended(&mut self) -> Option<i32> {
         let began = Instant::now();
         while began.elapsed() < Duration::from_secs(6) {
             if let Some(status) = self.0.try_wait().unwrap() {

@@ -137,7 +137,8 @@ fn network_named(name: &str, last: u64) -> multi_streams_types::state::NetworkIn
 #[test]
 fn chaos_ends_with_the_exact_files() {
     std::thread::scope(|scope| {
-        for seed in 1..=8 {
+        // The last one unplugs a network and switches it off as its last write lands.
+        for seed in (1..=8).chain([5239]) {
             scope.spawn(move || chaos(seed));
         }
     });

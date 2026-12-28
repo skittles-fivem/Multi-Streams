@@ -451,6 +451,84 @@ pub async fn uploads_that_did_not_start_stay_in_the_form(cx: &mut AsyncApp) -> O
     rig.close()
 }
 
+pub async fn many_uploads_are_asked_for_together(cx: &mut AsyncApp) -> Outcome {
+    let mut rig = open(scene::with_uploads(), cx).await?;
+    let paths: Vec<String> = (0..80).map(|n| format!(r"C:\Mine\{n:03}.pkg")).collect();
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    drop_files(&mut rig, &paths).await?;
+    let names = |sent: &[Command]| -> Vec<String> {
+        let sent = starts(sent).into_iter();
+        sent.map(|start| start.name.text().into_owned()).collect()
+    };
+    rig.commands();
+    rig.engine.hold(true);
+    rig.click("upload").await?;
+    // The look at the folder.
+    rig.engine.release(None);
+    rig.wait(200).await;
+    let mut asked = names(&rig.commands());
+    check!((2..=32).contains(&asked.len()), "{} at once", asked.len());
+    // As one is answered, the next is asked for.
+    rig.engine.release(Some(0));
+    rig.wait(100).await;
+    let next = names(&rig.commands());
+    check!(next.len() == 1, "{next:?}");
+    asked.extend(next);
+    rig.engine.hold(false);
+    // What is refused stays in the form, and no more are asked for after it.
+    rig.engine.allow_starts(Some(0));
+    rig.engine.release(None);
+    rig.wait(300).await;
+    let more = names(&rig.commands());
+    check!(!more.is_empty() && more.len() <= 32, "{more:?}");
+    asked.extend(more);
+    check!(asked.is_sorted() && asked[0] == "000.pkg", "{asked:?}");
+    check!(rig.says("The history can’t be written")?, "{}", rig.told());
+    let left = rig.place("drop-000.pkg")?.is_none() && rig.place("drop-079.pkg")?.is_some();
+    check!(left, "{}", rig.told());
+    // The rest goes, and nothing twice.
+    rig.engine.allow_starts(None);
+    rig.click("upload").await?;
+    rig.wait(500).await;
+    let rest = names(&rig.commands());
+    check!(rest.is_sorted() && rest.len() == 80 - 33, "{rest:?}");
+    check!(
+        rest.last().is_some_and(|last| last == "079.pkg"),
+        "{rest:?}"
+    );
+    check!(!rig.has("Button", "Cancel")?, "the form is still there");
+    rig.close()
+}
+
+pub async fn a_half_typed_server_is_not_thrown_away(cx: &mut AsyncApp) -> Outcome {
+    let words = "This server isn’t saved yet";
+    let mut rig = open(scene::with_uploads(), cx).await?;
+    rig.key("ctrl-,").await?;
+    rig.click("page-Servers").await?;
+    rig.click("add-server").await?;
+    rig.type_text("192.168.7.7").await?;
+    rig.click("page-General").await?;
+    rig.commands();
+    rig.click("save").await?;
+    rig.wait(300).await;
+    check!(rig.says(words)?, "{}", rig.told());
+    check!(rig.commands().is_empty(), "something was sent");
+    rig.click("save").await?;
+    let sent = rig.commands();
+    check!(
+        matches!(&sent[..], [Command::Servers(ServersCommand::Save { .. })]),
+        "{sent:?}"
+    );
+    rig.wait(100).await;
+    // One that was only looked at holds nobody up.
+    rig.click("edit-server-PS5").await?;
+    rig.click("page-General").await?;
+    rig.click("save").await?;
+    rig.wait(300).await;
+    check!(!rig.has("Button", "Save")?, "{}", rig.told());
+    rig.close()
+}
+
 pub async fn the_choices_reach_the_engine(cx: &mut AsyncApp) -> Outcome {
     let mut rig = open(scene::with_uploads(), cx).await?;
     drop_files(&mut rig, &[FOLDER]).await?;

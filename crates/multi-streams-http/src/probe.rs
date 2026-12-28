@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, HeaderValue, RANGE};
+use http::header::{CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue, RANGE};
 use http::{HeaderMap, StatusCode};
 use multi_streams_net::Connector;
 use multi_streams_types::engine::LinkRequest;
@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::HttpTimings;
 use crate::client::{Client, SendError, parse};
-use crate::filename::file_name_from_response;
+use crate::filename::{file_name_from_response, packed_name};
 use crate::headers::request_headers;
 use crate::range::{content_length, content_range, is_empty_file};
 use crate::version::{normalize_etag, text, validators};
@@ -63,6 +63,17 @@ async fn head(
     Ok((head, location))
 }
 
+/// Whether it may be the range that the server doesn't like.
+fn refuses_ranges(answer: &Head) -> bool {
+    match answer.status {
+        StatusCode::RANGE_NOT_SATISFIABLE => !is_empty_file(&answer.headers),
+        status => matches!(
+            status,
+            StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST | StatusCode::NOT_IMPLEMENTED
+        ),
+    }
+}
+
 fn no_response() -> Error {
     Error::new(
         ErrorKind::ConnectionTimedOut,
@@ -83,8 +94,8 @@ pub async fn probe(
     let mut redirects = 0;
     let first = loop {
         let mut answer = head(&mut client, &url, browser, Some(FIRST), deadline).await?;
-        if answer.0.status == StatusCode::FORBIDDEN {
-            // Some servers refuse any range like this, and serve the whole file.
+        if refuses_ranges(&answer.0) {
+            // They may still serve the whole file.
             answer = head(&mut client, &url, browser, None, deadline).await?;
         }
         let (first, location) = answer;
@@ -133,6 +144,10 @@ pub async fn probe(
     }
     let disposition = headers.get(CONTENT_DISPOSITION);
     let name = file_name_from_response(disposition.map(HeaderValue::as_bytes), url.path());
+    // Never asked for, but some send it so all the same.
+    let encodings = headers.get_all(CONTENT_ENCODING).iter();
+    let encodings: Vec<_> = encodings.filter_map(|value| value.to_str().ok()).collect();
+    let name = packed_name(name, &encodings.join(","));
     Ok(Probe {
         requested_url: link.url,
         final_url: url.into(),

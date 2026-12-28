@@ -367,7 +367,8 @@ impl Feed {
     }
 }
 
-/// Forces the hashes to the disk, which comes before every record that moves the mark.
+/// Forces the hashes to the disk, which comes before every record that moves the mark. But for
+/// the first one of a new file, as nothing was sent then that they could vouch for.
 pub async fn sync(tools: &Arc<Tools>, worker: &Arc<Worker>) -> Result<(), Halt> {
     let share = (tools.hashes.clone(), worker.clone());
     let synced = spawn_blocking(move || {

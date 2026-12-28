@@ -18,7 +18,7 @@ use multi_streams_types::remote::{
     EntryKind, Listing, RemoteEntry, RemoteName, RemotePath, ServerPlace,
 };
 
-use super::{found, labelled};
+use super::{found, labelled, room_for_parts};
 use crate::desk::Desk;
 use crate::item::plain;
 use crate::ui::{
@@ -331,6 +331,9 @@ impl RemoteFolder {
             .size_full()
             .into_any_element(),
         };
+        // What it is for and the folder's name are always there.
+        let extras = [true, self.new_folder.is_some(), self.error.is_some()];
+        let extras = extras.into_iter().filter(|there| *there).count();
         div()
             .id("remote-list")
             .role(Role::ListBox)
@@ -339,7 +342,7 @@ impl RemoteFolder {
             .tab_stop(true)
             .on_key_down(cx.listener(Self::key))
             .relative()
-            .h(px(250.))
+            .h(room_for_parts(250., extras, window))
             .w_full()
             .rounded(look.radius)
             .border_1()

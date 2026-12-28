@@ -70,8 +70,6 @@ pub struct Uploader {
     runs: BTreeMap<u32, u64>,
     /// The folders are there.
     has_folders: bool,
-    /// The user has said to use the folder that is there.
-    may_merge: bool,
     /// No file before this one in the plan is still to be begun.
     cursor: usize,
     /// Fewer at once than the user wants: the server took no more. With when that was last changed.
@@ -222,7 +220,6 @@ impl Uploader {
             by_size: BTreeSet::new(),
             runs: BTreeMap::new(),
             has_folders: false,
-            may_merge: false,
             cursor: 0,
             ceiling: None,
             checks: None,
@@ -625,7 +622,8 @@ impl Uploader {
             return;
         }
         let details = &upload(cx.download).details;
-        // If anything was sent already, the folder is ours or the user has said to use it.
+        let is_ours = (details.progress.as_ref()).is_some_and(|folder| folder.is_ours);
+        // So it is if anything was sent already, which is all that older records say of it.
         let is_begun = !details.files.is_empty()
             || self
                 .plan
@@ -634,7 +632,7 @@ impl Uploader {
                 .any(|f| f.state != FileState::Unfinished);
         let asks = details.is_folder() && details.if_exists == IfExists::Ask;
         let top = details.folder.join(details.name.clone());
-        let ask = (asks && !is_begun && !self.may_merge).then_some(top);
+        let ask = (asks && !is_begun && !is_ours).then_some(top);
         let folders = self.plan.folders.clone();
         self.order(Order::Folders { folders, ask }, None, false);
     }
@@ -776,6 +774,16 @@ impl Uploader {
                 error,
                 discard: false,
             });
+        }
+    }
+
+    /// Has the record saved for a worker that waits for it. After the end of a run nothing is, which
+    /// the worker hears by `saved` being dropped.
+    fn save(&mut self, saved: oneshot::Sender<Result<(), Error>>, cx: &mut TransferCx) {
+        if self.is_running() {
+            let ticket = SaveTicket(self.number());
+            self.saves.insert(ticket, saved);
+            cx.ask(HostAction::Save { ticket });
         }
     }
 
@@ -1122,12 +1130,16 @@ impl Transfer for Uploader {
                     }
                 }
                 self.apply(*file, by.as_ref(), cx);
-                // After the end of a run nothing is saved for it, which the worker hears by this
-                // being dropped.
-                if let Some(saved) = saved.filter(|_| self.is_running()) {
-                    let ticket = SaveTicket(self.number());
-                    self.saves.insert(ticket, saved);
-                    cx.ask(HostAction::Save { ticket });
+                if let Some(saved) = saved {
+                    self.save(saved, cx);
+                }
+            }
+            Said::FolderIsFree { saved } => {
+                if self.is_running() {
+                    if let Some(folder) = &mut upload(cx.download).details.progress {
+                        folder.is_ours = true;
+                    }
+                    self.save(saved, cx);
                 }
             }
             Said::Sent => self.collect(id, cx),
@@ -1247,13 +1259,18 @@ impl UploadTransfer for Uploader {
         if let QuestionKind::FolderTaken { .. } = question.kind {
             match answer {
                 Answer::Merge(if_exists) => {
-                    self.may_merge = true;
                     details.if_exists = *if_exists;
+                    if let Some(folder) = &mut details.progress {
+                        folder.is_ours = true;
+                    }
                 }
                 Answer::NewName(name) => {
                     let into = details.folder.clone();
                     rename_folder(&mut self.plan, &into, name);
                     details.name = name.clone();
+                    if let Some(folder) = &mut details.progress {
+                        folder.is_ours = false;
+                    }
                     self.has_folders = false;
                 }
                 _ => {}

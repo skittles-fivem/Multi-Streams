@@ -1,6 +1,6 @@
 //! Starting an upload: what to send, which server, which folder there.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -740,16 +740,39 @@ impl NewUpload {
                     // A server that can't be reached now is no reason to stop: the upload waits.
                     return Ok(Begun::NoFolder(folder));
                 }
-                let mut started = Vec::new();
-                for unsent in requests {
-                    let number = unsent.number;
-                    let id = engine.start_upload(unsent.for_server(server)).await?;
-                    started.push(id);
+                // Each waits for the disk, which takes many together in little more time than one.
+                // Asked for in the order of the list, which the engine keeps.
+                let mut requests = requests.into_iter();
+                let (mut under_way, mut started) = (VecDeque::new(), Vec::new());
+                let mut refused = None;
+                loop {
+                    // Once one is refused no more are asked for, but those under way may still start.
+                    while refused.is_none()
+                        && under_way.len() < STARTS_AT_ONCE
+                        && let Some(unsent) = requests.next()
+                    {
+                        let number = unsent.number;
+                        let answer = engine.start_upload(unsent.for_server(server));
+                        under_way.push_back((number, answer));
+                    }
+                    let Some((number, answer)) = under_way.pop_front() else {
+                        break;
+                    };
+                    match answer.await {
+                        Ok(id) => started.push(id),
+                        Err(error) => {
+                            refused.get_or_insert(error);
+                            continue;
+                        }
+                    }
                     // Whatever comes after, this one isn't started twice.
                     let _ = this.update(cx, |this, cx| {
                         this.take_out(number);
                         cx.notify();
                     });
+                }
+                if let Some(error) = refused {
+                    return Err(error);
                 }
                 if let Some(draft) = remembered {
                     // Only a convenience: without it the next one starts in the old folder.
@@ -1300,6 +1323,9 @@ impl Unsent {
         }
     }
 }
+
+/// How many starts the engine is asked for before the first of them is answered.
+const STARTS_AT_ONCE: usize = 32;
 
 enum Begun {
     All(Vec<DownloadId>),

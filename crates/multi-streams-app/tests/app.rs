@@ -5,6 +5,7 @@
 mod support;
 
 use std::process::{Command as Process, ExitCode};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ use multi_streams_types::fakes::{FakeShell, ManualClock, ShellCall};
 use multi_streams_types::future::BoxFuture;
 use multi_streams_types::schedule::TimeStyle;
 use multi_streams_types::shell::ShellEvent;
-use multi_streams_windows::{AppIdentity, STARTED_BY_WINDOWS};
+use multi_streams_windows::{AppIdentity, STARTED_BY_WINDOWS, load_only_from_windows};
 use support::engine::Engine;
 use support::scene;
 use support::win::{Hwnd, own_window};
@@ -41,6 +42,8 @@ const CASES: [(&str, fn(), Duration); 3] = [
 ];
 
 fn main() -> ExitCode {
+    // As the program does, so that a window is known to open all the same.
+    load_only_from_windows();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if let [flag, name] = &arguments[..]
         && flag == "--case"
@@ -102,6 +105,7 @@ struct Seen {
     shell: Arc<FakeShell>,
     mailbox: Mailbox,
     numbers: Arc<Mutex<Vec<Option<isize>>>>,
+    quitting: Arc<AtomicUsize>,
 }
 
 fn window() -> Option<Hwnd> {
@@ -110,10 +114,14 @@ fn window() -> Option<Hwnd> {
         .find_map(own_window)
 }
 
-fn until(what: &str, mut holds: impl FnMut() -> bool) {
+fn until(what: &str, holds: impl FnMut() -> bool) {
+    within(Duration::from_secs(8), what, holds);
+}
+
+fn within(time: Duration, what: &str, mut holds: impl FnMut() -> bool) {
     let began = Instant::now();
     while !holds() {
-        if began.elapsed() > Duration::from_secs(8) {
+        if began.elapsed() > time {
             eprintln!("    never: {what}");
             std::process::exit(1);
         }
@@ -131,11 +139,13 @@ fn start(
     let shell = Arc::new(FakeShell::default());
     let mailbox = Mailbox::default();
     let numbers = Arc::new(Mutex::new(Vec::new()));
+    let quitting = Arc::new(AtomicUsize::new(0));
     let seen = Seen {
         engine: engine.clone(),
         shell: shell.clone(),
         mailbox: mailbox.clone(),
         numbers: numbers.clone(),
+        quitting: quitting.clone(),
     };
     std::thread::spawn(move || {
         // A failure here must end the process, or it would run on.
@@ -176,6 +186,9 @@ fn start(
         }),
         arguments: arguments.iter().map(|&word| word.to_owned()).collect(),
         show: false,
+        quitting: Box::new(move || {
+            quitting.fetch_add(1, Ordering::SeqCst);
+        }),
     });
 }
 
@@ -253,8 +266,15 @@ fn never_ends() {
     start(scene::snapshot(), true, &[], |seen| {
         until("a window", || window().is_some());
         std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(seen.quitting.load(Ordering::SeqCst), 0);
         seen.mailbox.put(ShellEvent::TrayQuit);
+        seen.mailbox.put(ShellEvent::TrayQuit);
+        // Well before the app gives up on its engine and ends, which would look like success.
+        within(Duration::from_secs(1), "later copies are told", || {
+            seen.quitting.load(Ordering::SeqCst) == 1
+        });
         std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(seen.quitting.load(Ordering::SeqCst), 1);
         assert!(
             window().is_some(),
             "it quits without waiting for what is being saved"

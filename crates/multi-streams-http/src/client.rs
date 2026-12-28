@@ -19,6 +19,8 @@ use url::Url;
 
 /// More are of no use to one stream: only redirects lead to other hosts.
 const MOST_LINES: usize = 4;
+/// Sites that set a cookie for each of their partners send far more than the 100 that are usual.
+const MOST_HEADERS: usize = 1000;
 /// The body of a redirect is read up to this much, to keep its connection.
 const SMALL_BODY: usize = 64 * 1024;
 
@@ -201,6 +203,7 @@ impl Client {
         let (sender, connection) = http1::Builder::new()
             // Some servers know no other way to write them.
             .title_case_headers(true)
+            .max_headers(MOST_HEADERS)
             .handshake(TokioIo::new(conn.stream))
             .await
             .map_err(|error| SendError::Connection(broken(&error)))?;

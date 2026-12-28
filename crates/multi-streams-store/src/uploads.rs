@@ -23,7 +23,7 @@ use serde_json::Value;
 use crate::disk::{Disk, MANIFEST_TRIES, TRIES, refuse_link, replace_file, retry};
 use crate::json::{Fields, Object, put};
 use crate::json_file::{Contents, Limits, read_json};
-use crate::manifest::{Downloads, Saved};
+use crate::manifest::{Downloads, Saved, Written, print_of};
 use crate::{record, upload_record};
 
 /// The version of every record of an upload. Those of downloads stay [`crate::manifest`]'s, so that
@@ -87,17 +87,18 @@ pub fn plan_of_one(file: &FileUpload) -> UploadPlan {
 
 impl UploadRecord {
     /// Fails for one that would not read back as it is.
-    fn write(&self) -> Result<Vec<u8>, Error> {
+    fn write(&self) -> Result<Written, Error> {
         record::check_sizes(&self.info)?;
         let details = Details::Upload(Box::new(self.details.clone()));
         let mut object = Object::new();
         put(&mut object, "version", Some(UPLOAD_VERSION));
-        put(&mut object, "savedAt", Some(self.saved_at));
         put(
             &mut object,
             "state",
             Some(record::write(&self.info, &details)?),
         );
+        let print = print_of([Value::from(object.clone()).to_string().as_str()]);
+        put(&mut object, "savedAt", Some(self.saved_at));
         let reads_back = Self::read(&object).is_ok_and(|read| {
             read.details == self.details
                 && read.info.bytes_downloaded == self.info.bytes_downloaded
@@ -110,7 +111,7 @@ impl UploadRecord {
                 "This upload can’t be saved",
             ));
         }
-        Ok(bytes)
+        Ok(Written { bytes, print })
     }
 
     pub(crate) fn read(object: &Object) -> Result<Self, &'static str> {
@@ -215,7 +216,7 @@ impl Downloads {
 
     /// Saves an upload, on the disk itself when it returns. For `revision` see [`Self::save`].
     pub fn save_upload(&self, record: &UploadRecord, revision: u64) -> Result<Saved, Error> {
-        self.save_bytes(record.info.id, revision, || record.write())
+        self.save_written(record.info.id, revision, || record.write(), || Ok(()))
     }
 
     /// Keeps the list of a folder's files. Once, before the first [`Self::save_upload`]: without it

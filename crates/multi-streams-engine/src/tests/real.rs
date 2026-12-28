@@ -2,6 +2,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::thread::sleep;
 
@@ -258,4 +259,85 @@ fn a_link_is_renewed_for_the_run_that_waits_for_it_and_not_only_for_the_one_that
         sleep(Duration::from_millis(200));
         app.done(Command::Resume(id));
     });
+}
+
+/// Bytes that came in, by the app's own count, for a file fetched under a limit.
+fn counted_under_a_limit(streams: u32, networks: &[&str]) -> u64 {
+    let file = content(0, LIMITED);
+    let url = serve(move |head, out| {
+        let (from, to) = range(head, LIMITED);
+        let body = &file[from as usize..=to as usize];
+        send(out, &part_head((from, to), LIMITED, "\"tag-1\""), body);
+    });
+    let rig = Rig::new();
+    let mut app = real(&rig);
+    app.set(SettingsPatch {
+        speed_limit: Some(NonZeroU64::new(4 * MIB)),
+        ..SettingsPatch::default()
+    });
+    let mut request = rig.request(1);
+    request.url = format!("{url}/file");
+    request.total_bytes = LIMITED;
+    request.networks = networks.iter().map(|&network| network.into()).collect();
+    source(&mut request).requested_url = None;
+    source(&mut request).streams = Streams::fixed(streams).unwrap();
+    let id = app.start(request);
+    until_over(&mut app, id);
+    assert_whole(&rig.out().join("file-1.bin"), LIMITED);
+    // The window is told every two seconds.
+    let sum = |s: &Snapshot| s.usage.values().sum::<u64>();
+    app.until("the whole count", |s| sum(s) >= LIMITED);
+    sum(app.state())
+}
+
+const LIMITED: u64 = 24 * MIB;
+
+#[test]
+fn nothing_is_fetched_twice_because_a_limit_holds_the_streams_up() {
+    for (streams, networks) in [(128, &["Wi-Fi"][..]), (16, &["Wi-Fi", "Ethernet"])] {
+        let counted = counted_under_a_limit(streams, networks);
+        let twice = counted - LIMITED;
+        assert!(
+            twice <= LIMITED / 50,
+            "{} KiB twice with {streams} streams",
+            twice / 1024
+        );
+    }
+}
+
+#[test]
+fn a_download_that_was_just_paused_shows_no_speed() {
+    let file = content(0, 64 * MIB);
+    let url = serve(move |head, out| {
+        let (from, to) = range(head, 64 * MIB);
+        send(out, &part_head((from, to), 64 * MIB, "\"tag-1\""), b"");
+        for piece in file[from as usize..=to as usize].chunks(1024) {
+            if out.write_all(piece).is_err() {
+                return;
+            }
+            sleep(Duration::from_millis(2));
+        }
+    });
+    let mut rig = Rig::new();
+    // It is nearly always time for one.
+    rig.timings.tick = Duration::from_millis(1);
+    rig.timings.update = Duration::ZERO;
+    let mut app = real(&rig);
+    let mut request = rig.request(1);
+    request.url = format!("{url}/file");
+    request.total_bytes = 64 * MIB;
+    source(&mut request).requested_url = None;
+    source(&mut request).streams = Streams::fixed(64).unwrap();
+    let id = app.start(request);
+    for _ in 0..150 {
+        app.until("a speed", |s| {
+            s.download(id).is_some_and(|d| d.info.speed > 0.0)
+        });
+        app.done(Command::Pause(id));
+        app.until_paused(id);
+        // Each state on the way is looked at as it comes.
+        sleep(Duration::from_millis(15));
+        app.catch_up();
+        app.done(Command::Resume(id));
+    }
 }

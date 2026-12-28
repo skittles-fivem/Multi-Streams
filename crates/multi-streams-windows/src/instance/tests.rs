@@ -67,6 +67,25 @@ fn a_second_start_hands_over_its_arguments_and_a_later_one_takes_over() {
 }
 
 #[test]
+fn a_start_while_the_first_copy_quits_waits_and_takes_over() {
+    let folder = TestFolder::new();
+    let identity = identity();
+    // It must hear of nothing: it couldn't act on it any more.
+    let running = first(Instance::claim(&identity, folder.path(), &[], unheard()));
+    running.stop_answering()();
+    let quits = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(400));
+        drop(running);
+    });
+    let began = Instant::now();
+    let link = words(&["multistreams://download?url=x"]);
+    let next = Instance::claim(&identity, folder.path(), &link, unheard());
+    drop(first(next));
+    assert!(began.elapsed() >= Duration::from_millis(300));
+    quits.join().unwrap();
+}
+
+#[test]
 fn every_spelling_of_the_folder_is_the_same_copy_and_other_folders_are_not() {
     let folder = TestFolder::new();
     let identity = identity();

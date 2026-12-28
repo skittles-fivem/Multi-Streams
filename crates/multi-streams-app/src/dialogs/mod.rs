@@ -17,7 +17,7 @@ use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Div, Render, SharedString, Window, div, px};
+use gpui_kit::{AnyElement, App, Context, Div, Pixels, Render, SharedString, Window, div, px};
 
 use crate::ui::{column, look, remember, row};
 use crate::window::Shell;
@@ -73,6 +73,14 @@ fn open_form<F: Form>(
             .on_close(move |_, window, cx| close.update(cx, |form, cx| form.closed(window, cx)))
             .child(form.clone())
     });
+}
+
+/// How high the scrolling part of a form may be: `most`, or less where the window has no room for the
+/// form's title and buttons around it, and for `extras` messages below it.
+fn room_for_parts(most: f32, extras: usize, window: &Window) -> Pixels {
+    let around = 190. + 56. * extras as f32;
+    let left = window.viewport_size().height.as_f32() - around;
+    px(left.min(most).max(120.))
 }
 
 /// A button whose place the tests can find.

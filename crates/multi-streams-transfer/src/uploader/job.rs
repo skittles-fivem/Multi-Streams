@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use multi_streams_types::error::{Error, ErrorKind};
 use multi_streams_types::ids::NetworkId;
-use multi_streams_types::remote::{RemoteName, RemotePath};
+use multi_streams_types::remote::{RemoteName, RemotePath, ServerSoftware};
 use multi_streams_types::upload::{
     BlockHash, CheckAgain, Checked, DataPorts, FileUpload, IfExists, QuestionKind, ResumePoint,
     SameSource, SourceFile, UploadResult, UploadStep,
@@ -260,7 +260,7 @@ impl<'a> Job<'a> {
         let (size, mark) = (self.size(), self.record().sent_mark);
         match there {
             None if step == UploadStep::Renaming => self.find_renamed().await?,
-            None if mark == 0 && !self.record().in_place => {
+            None if (mark == 0 || !self.had_some()) && !self.record().in_place => {
                 self.send(0, 0, WriteMode::Create).await?;
             }
             None => return Err(Halt::Ask(QuestionKind::PartMissing)),
@@ -475,6 +475,9 @@ impl<'a> Job<'a> {
                 let file = self.record();
                 (file.final_path(), file.if_exists)
             };
+            if self.lane.is_free(&path).await? {
+                break;
+            }
             let Some(taken) = self.lane.stat(&path).await? else {
                 break;
             };
@@ -490,9 +493,9 @@ impl<'a> Job<'a> {
                 break;
             };
             let path = self.record().folder.join(name.clone());
-            if self.lane.stat(&path).await?.is_none() {
+            if self.lane.is_free(&path).await? {
+                // Saved with the first mark, right before anything is made there.
                 self.record().partial_name = Some(name);
-                self.save().await?;
                 self.is_free = true;
                 return Ok(());
             }
@@ -516,7 +519,7 @@ impl<'a> Job<'a> {
         for number in 1..MOST_NAMES {
             let name = self.name.numbered(number);
             let path = self.record().folder.join(name.clone());
-            if self.lane.stat(&path).await?.is_none() {
+            if self.lane.is_free(&path).await? {
                 self.record().final_name = name;
                 return Ok(());
             }
@@ -530,12 +533,18 @@ impl<'a> Job<'a> {
         let timings = self.lane.tools.timings;
         let is_renaming = self.record().step == UploadStep::Renaming;
         let is_sent = self.record().sent_mark > 0;
-        let mut missing = timings.missing.iter();
+        // Some servers hide it for a while. A console's don't, and one that surely had nothing yet was
+        // most likely never made.
+        let software = self.lane.open()?.session.greeting().software.clone();
+        let waits = match software == ServerSoftware::Unknown || self.had_some() {
+            true => &timings.missing[..],
+            false => &[timings.settle][..],
+        };
+        let mut missing = waits.iter();
         let mut last = None;
         for _ in 0..MOST_LOOKS {
             match self.lane.stat(&path).await? {
                 None if !is_sent || is_renaming => return Ok(None),
-                // Some servers hide it for a while.
                 None => match missing.next() {
                     Some(wait) => {
                         self.lane.watch.sleep(*wait).await?;
@@ -558,6 +567,13 @@ impl<'a> Job<'a> {
         Err(Halt::Lost(SessionError::Connection(error)))
     }
 
+    /// Whether the server surely had some of it once. The first mark is saved before the file is made
+    /// there, so by itself it says nothing.
+    fn had_some(&self) -> bool {
+        let file = self.record();
+        file.confirmed > 0 || file.sent_mark > self.lane.tools.sizes.mark
+    }
+
     /// Where to go on, with so many bytes there. At the size of the file if it is all there.
     async fn judge(&mut self, there: u64) -> Result<u64, Halt> {
         let size = self.size();
@@ -574,8 +590,7 @@ impl<'a> Job<'a> {
         }
         if there == 0 && size > 0 {
             // Nothing is lost by beginning at 0, but for what the server once had.
-            let had_some = file.confirmed > 0 || file.sent_mark > self.lane.tools.sizes.mark;
-            return match had_some {
+            return match self.had_some() {
                 true => Err(Halt::Ask(QuestionKind::PartMissing)),
                 false => Ok(0),
             };
@@ -824,6 +839,7 @@ impl<'a> Job<'a> {
         self.is_free = false;
         let tools = self.lane.tools.clone();
         let path = self.there()?;
+        let old_mark = self.record().sent_mark;
         if how != WriteMode::Create {
             sync(&tools, &self.lane.worker).await?;
             let now = self.lane.stat(&path).await?.map(|now| now.size);
@@ -855,6 +871,14 @@ impl<'a> Job<'a> {
                 file.step = UploadStep::Sending;
                 file.confirmed = from;
                 file.compared_to = file.compared_to.min(from);
+            }
+            self.save().await?;
+        } else {
+            // The name and the first mark in one, as many small files wait for nothing so much as for
+            // the disk.
+            {
+                let mut file = self.record();
+                file.sent_mark = tools.sizes.mark.min(file.source.size);
             }
             self.save().await?;
         }
@@ -901,6 +925,10 @@ impl<'a> Job<'a> {
         let (at, why) = (feed.at(), feed.why.take());
         drop(feed);
         self.high = self.high.max(at);
+        if how == WriteMode::Create && at == 0 {
+            // Nothing was handed out.
+            self.record().sent_mark = old_mark;
+        }
         self.after_write(from, at, how, written, why).await
     }
 
@@ -1087,7 +1115,13 @@ impl<'a> Job<'a> {
         }
         self.refused_to_go_on = false;
         if is_whole {
-            return self.save().await;
+            // Before the checks, which take a while where there is much to look at. A small file is
+            // looked at in a moment, and saved then, before it gets its name. Should the app end in
+            // between, it is looked at again.
+            return match size > self.lane.tools.sizes.mark {
+                true => self.save().await,
+                false => Ok(()),
+            };
         }
         // It said that it has it all, and it hasn't.
         self.in_doubt = matches!(how, WriteMode::GoOn { .. });

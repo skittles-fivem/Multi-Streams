@@ -201,6 +201,9 @@ pub(crate) fn write(info: &DownloadInfo, details: &Details) -> Result<Object, Er
             set("status", "error".into());
             set("error", write_error(error));
             set("resumable", (*resumable).into());
+            if let Some(at) = info.failed_at {
+                set("failedAt", at.into());
+            }
         }
         DownloadStatus::Cancelled => set("status", "cancelled".into()),
     }
@@ -350,6 +353,9 @@ pub(crate) fn read_info(
         Some("cancelled") => DownloadStatus::Cancelled,
         _ => return Err("its status is not one there is"),
     };
+    // It was saved when it failed, or later.
+    let failed_at = matches!(status, DownloadStatus::Failed { .. })
+        .then(|| state.millis("failedAt").unwrap_or(saved_at));
     let mut networks: Vec<DownloadNetwork> = Vec::new();
     for network in state.list("networks").unwrap_or_default() {
         if let Some(network) = read_network(network)
@@ -383,6 +389,7 @@ pub(crate) fn read_info(
         status,
         started_at,
         total_paused_ms: state.count("totalPausedMs").unwrap_or(0),
+        failed_at,
         scheduled: state.flag("scheduled") == Some(true),
         networks,
         speed_history: read_speeds(state).unwrap_or_default(),

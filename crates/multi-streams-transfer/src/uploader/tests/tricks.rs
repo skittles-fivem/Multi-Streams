@@ -28,7 +28,7 @@ pub struct Tricks {
     /// The next write that ends well has its last word lost.
     pub lose_last_word: AtomicBool,
     pub pace: Mutex<Duration>,
-    /// Before each time something is read back.
+    /// Before each time something is read back or a folder is made.
     pub pace_reads: Mutex<Duration>,
     /// Done once, right after something was deleted.
     pub on_remove: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -339,6 +339,8 @@ impl RemoteFolder for TrickySession {
     fn make<'a>(&'a mut self, folder: &'a RemotePath) -> BoxFuture<'a, Result<(), SessionError>> {
         Box::pin(async move {
             self.step().await?;
+            let pace = *self.1.pace_reads.lock().unwrap();
+            tokio::time::sleep(pace).await;
             let made = self.0.make(folder).await;
             self.step().await?;
             made

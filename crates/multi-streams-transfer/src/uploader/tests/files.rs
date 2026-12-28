@@ -399,6 +399,46 @@ fn a_folder_can_get_another_name() {
 }
 
 #[test]
+fn a_folder_paused_while_it_is_made_is_known_as_its_own() {
+    let files = many(5, 9_000);
+    for last in 0..5 {
+        let mut rig = folder(&files);
+        *rig.tricks.pace_reads.lock().unwrap() = Duration::from_millis(30);
+        let (server, last) = (rig.server.clone(), path(&format!("/data/game/sub{last}")));
+        rig.watch = Box::new(move |_| server.has(&last));
+        assert_eq!(rig.go(), End::Paused);
+        rig.watch = Box::new(|_| false);
+        rig.restart();
+        assert_eq!(rig.go(), End::AllEnded);
+        check_all(&rig, &files);
+    }
+}
+
+#[test]
+fn a_folder_that_somebody_else_made_is_asked_about_until_there_is_an_answer() {
+    let files = many(4, 900);
+    let asks = |end: End| matches!(end, End::Asked(QuestionKind::FolderTaken { .. }));
+    let mut rig = folder(&files);
+    rig.server.put(&path("/data/game/x"), "old");
+    rig.server.put(&path("/data/game 2/x"), "old");
+    for _ in 0..2 {
+        assert!(asks(rig.go()));
+        rig.restart();
+    }
+    assert!(asks(rig.go()));
+    rig.answer(Answer::NewName(name("game 2")));
+    rename_folder(&mut rig.plan, &path("/data"), &name("game 2"));
+    rig.save_now();
+    rig.restart();
+    assert!(asks(rig.go()), "the new name says nothing of this one");
+    // A yes outlasts a restart.
+    rig.answer(Answer::Merge(IfExists::Ask));
+    rig.restart();
+    assert_eq!(rig.go(), End::AllEnded);
+    assert_eq!(rig.server.files().len(), 7);
+}
+
+#[test]
 fn a_server_that_takes_only_a_few_gets_no_more() {
     let files = many(20, 9_000);
     let mut rig = folder(&files);

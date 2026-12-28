@@ -24,7 +24,7 @@ use crate::actions::Action;
 use crate::desk::{Desk, Parts};
 use crate::look::{Design, Look};
 use crate::sys;
-use crate::window::{SMALLEST, Shell, TITLE};
+use crate::window::{Shell, TITLE, fitting, smallest};
 
 /// How long saving may take when quitting.
 const PATIENCE: Duration = Duration::from_secs(3);
@@ -87,6 +87,8 @@ pub struct Plan {
     pub arguments: Vec<String>,
     /// Whether the window is seen. The tests keep it hidden, off the user's desktop.
     pub show: bool,
+    /// Called once, when quitting begins. What is handed over after that would be lost.
+    pub quitting: Box<dyn Fn()>,
 }
 
 /// The window, while there is one, and what outlives it.
@@ -102,6 +104,7 @@ struct Running {
     desk: Entity<Desk>,
     set_window: SetWindow,
     is_seen: bool,
+    quitting: Box<dyn Fn()>,
     open: RefCell<Open>,
 }
 
@@ -122,6 +125,7 @@ fn start(plan: Plan, cx: &mut App) {
         tray,
         arguments,
         show,
+        quitting,
     } = plan;
     gpui_kit::init(cx);
     Look::new(Design::default(), false).install(cx);
@@ -131,6 +135,7 @@ fn start(plan: Plan, cx: &mut App) {
         desk,
         set_window: set_window.into(),
         is_seen: show,
+        quitting,
         open: RefCell::new(Open {
             window: None,
             number: None,
@@ -313,6 +318,7 @@ impl Running {
         if std::mem::replace(&mut self.open.borrow_mut().is_quitting, true) {
             return;
         }
+        (self.quitting)();
         let saved = self.desk.read(cx).parts().engine.shutdown();
         let running = self.clone();
         cx.spawn(async move |cx| {
@@ -345,7 +351,9 @@ pub fn open_window(
     opened: impl FnOnce(Option<isize>) + 'static,
     may_close: impl Fn(&mut App) -> bool + 'static,
 ) -> gpui_kit::Task<gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)>> {
-    let area = gpui_kit::Bounds::centered(None, size(px(1280.), px(840.)), cx);
+    let screen = cx.primary_display();
+    let room = screen.map(|screen| screen.visible_bounds().size);
+    let area = gpui_kit::Bounds::centered(None, fitting(size(px(1280.), px(840.)), room), cx);
     // On a small screen its corner must still be on it.
     let origin = point(area.origin.x.max(px(0.)), area.origin.y.max(px(0.)));
     let options = WindowOptions {
@@ -358,7 +366,7 @@ pub fn open_window(
         }),
         focus: show,
         show,
-        window_min_size: Some(size(px(SMALLEST.0), px(SMALLEST.1))),
+        window_min_size: Some(smallest(room)),
         ..Default::default()
     };
     let desk = desk.clone();

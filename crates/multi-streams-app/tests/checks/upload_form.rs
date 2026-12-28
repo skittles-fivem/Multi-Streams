@@ -349,6 +349,29 @@ pub async fn thousands_of_files_do_not_hold_the_window_up(cx: &mut AsyncApp) -> 
     rig.close()
 }
 
+pub async fn the_lists_of_files_fit_a_low_window(cx: &mut AsyncApp) -> Outcome {
+    let mut rig = Rig::open(scene::with_uploads(), (720, 440), cx).await?;
+    let height = rig.with(|window, _| window.viewport_size().height)?;
+    check!(height <= px(441.), "it is {height:?} high");
+    let is_there = |rig: &mut Rig, part: &str| -> Outcome {
+        let place = rig.place(part)?.ok_or_else(|| format!("no {part}"))?;
+        check!(place.bottom() <= height, "{part} is at {place:?}");
+        Ok(())
+    };
+    rig.engine.plan_files(500);
+    run(&mut rig, Action::ShowFiles, id(33));
+    rig.wait(400).await;
+    is_there(&mut rig, "files")?;
+    is_there(&mut rig, "cancel")?;
+    rig.key("escape").await?;
+    rig.wait(300).await;
+    drop_files(&mut rig, &[FILE]).await?;
+    rig.click("browse").await?;
+    rig.wait(300).await;
+    is_there(&mut rig, "use-folder")?;
+    rig.close()
+}
+
 pub async fn the_files_of_a_folder_are_read_by_keyboard(cx: &mut AsyncApp) -> Outcome {
     let mut rig = Rig::open(scene::with_uploads(), (1280, 840), cx).await?;
     rig.engine.plan_files(500);

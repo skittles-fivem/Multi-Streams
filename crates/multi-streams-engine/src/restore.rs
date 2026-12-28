@@ -225,9 +225,9 @@ impl Seed {
             if ![partial_is_missing(), partial_is_replaced()].contains(error) {
                 return;
             }
-            self.download.info.status = DownloadStatus::Paused {
-                since: self.manifest.saved_at,
-            };
+            let info = &mut self.download.info;
+            let since = info.stopped_at().unwrap_or(self.manifest.saved_at);
+            info.status = DownloadStatus::Paused { since };
         }
         let partial = look(&self.manifest.partial_path);
         if self.take_up_published(&partial) {
@@ -253,10 +253,8 @@ impl Seed {
                 return;
             }
         };
-        self.download.info.status = DownloadStatus::Failed {
-            error,
-            resumable: false,
-        };
+        let saved_at = self.manifest.saved_at;
+        self.download.info.fail(error, false, saved_at);
     }
 
     /// Whether the app ended after the finished file had got its name, but before that was saved.
@@ -322,10 +320,16 @@ pub(crate) fn drop_unwritten(download: &mut Download, size: u64) {
     recount(download);
 }
 
-/// Of several unfinished ones that write to the same file, keeps the one started last. The others would scramble
-/// it. Returns those to forget, without touching the file.
+/// Of several unfinished ones that write to the same file, keeps the one whose file it is, or else the one started
+/// last: the clock can have been wrong. The others would scramble it. Returns those to forget, without touching
+/// the file.
 pub(crate) fn drop_shared(seeds: &mut Vec<Seed>) -> Vec<DownloadId> {
-    seeds.sort_by_key(|seed| std::cmp::Reverse(seed.download.info.started_at));
+    seeds.sort_by_key(|seed| {
+        // Known by its number, or at least there.
+        let is_own = seed.identity.is_some() && seed.identity == seed.manifest.partial;
+        let claim = (is_own, seed.identity.is_some());
+        std::cmp::Reverse((claim, seed.download.info.started_at))
+    });
     let mut taken = BTreeSet::new();
     let mut dropped = Vec::new();
     seeds.retain(|seed| {

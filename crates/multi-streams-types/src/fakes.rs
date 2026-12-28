@@ -344,6 +344,7 @@ pub fn download(id: u8, started_at: UnixMillis) -> Download {
             status: DownloadStatus::Downloading,
             started_at,
             total_paused_ms: 0,
+            failed_at: None,
             scheduled: false,
             networks: Vec::new(),
             speed_history: Default::default(),

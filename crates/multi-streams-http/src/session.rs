@@ -27,6 +27,9 @@ use crate::version::{Check, Version, changed, compare, is_labelled, validators};
 const MAX_REDIRECTS: usize = 5;
 /// How often a sample is asked for until a server with the label in question answers.
 const SAMPLE_TRIES: usize = 4;
+/// A server may answer with less than it was asked for. With less than this at a time, going on at
+/// once would mean a flood of requests.
+const SMALLEST_PART: u64 = 16 * 1024;
 /// The longest wait for a limit before asking it again.
 const LIMIT_LOOK: Duration = Duration::from_secs(1);
 
@@ -363,14 +366,31 @@ impl HttpSession {
 
     async fn read_part(
         &mut self,
-        from: u64,
+        mut from: u64,
         end: &SharedEnd,
         to: &mut dyn Sink,
     ) -> Result<ReadEnd, SessionError> {
+        loop {
+            let (how, up_to) = self.read_answer(from, end, to).await?;
+            match up_to {
+                Some(up_to) if up_to < end.get() => from = up_to,
+                _ => return Ok(how),
+            }
+        }
+    }
+
+    /// Reads what one request brings. If the server has said that this is less than was asked for, it
+    /// also gives where to go on.
+    async fn read_answer(
+        &mut self,
+        from: u64,
+        end: &SharedEnd,
+        to: &mut dyn Sink,
+    ) -> Result<(ReadEnd, Option<u64>), SessionError> {
         let link = self.source.link();
         let asked = Some(end.get()).filter(|end| *end != u64::MAX);
         if asked.is_some_and(|asked| asked <= from) {
-            return Ok(ReadEnd::Reusable);
+            return Ok((ReadEnd::Reusable, None));
         }
         let range = match asked {
             // Some servers refuse any range, and an empty file has no byte 0 to begin at.
@@ -380,15 +400,16 @@ impl HttpSession {
         };
         let answer = self.ask(&link, range.as_deref()).await?;
         self.check(&answer, &link, from, asked)?;
+        let up_to = asked.and_then(|asked| shorter_part(&answer, from, asked));
         let (body, used) = answer.into_parts();
-        let result = read_body(body, from, asked, end, to, self.source.timings).await;
+        let result = read_body(body, from, up_to.or(asked), end, to, self.source.timings).await;
         if let Ok(how) = result {
             self.source.served(link.number);
             if how == ReadEnd::Reusable {
                 self.client.keep(used);
             }
         }
-        result
+        result.map(|how| (how, up_to))
     }
 
     /// Whether nothing about that label is in doubt, or not any more.
@@ -479,6 +500,18 @@ impl HttpSession {
     }
 }
 
+/// Where the part ends that is in an answer, if that is before what was asked for and the answer
+/// leaves no doubt about it (RFC 9110, 15.3.7).
+fn shorter_part(answer: &Answer, from: u64, asked: u64) -> Option<u64> {
+    if answer.status != StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
+    let up_to = content_range(&answer.headers)?.end.checked_add(1)?;
+    let size = up_to.checked_sub(from)?;
+    let is_clear = content_length(&answer.headers) == Some(size);
+    (is_clear && up_to < asked && size >= SMALLEST_PART).then_some(up_to)
+}
+
 fn refused(status: u16, headers: &HeaderMap, link: &Link) -> SessionError {
     let error = Error::range_status(status);
     let retry_after = retry_after(headers, SystemTime::now());
@@ -503,6 +536,7 @@ async fn read_body(
     timings: TransferTimings,
 ) -> Result<ReadEnd, SessionError> {
     let mut position = from;
+    to.ready().await;
     loop {
         let whole = asked == Some(position);
         if whole && body.is_end_stream() {

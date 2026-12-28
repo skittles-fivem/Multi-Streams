@@ -46,6 +46,22 @@ impl SafeFileName {
         Self(finish_name(&replaced))
     }
 
+    /// Cleans a name that a server gave, which may be out to have Explorer act on the file: see
+    /// [`is_acted_on`]. One that the user typed is theirs to choose.
+    pub fn from_server(untrusted: &str) -> Self {
+        let name = Self::new(untrusted);
+        if name.0.eq_ignore_ascii_case("desktop.ini") {
+            return Self(format!("_{name}"));
+        }
+        // A long name is cut short later, which can uncover such an ending.
+        let short = CandidateNames::new(name.clone(), NameUse::PartialFile).get(0);
+        let mut names = [Some(name.0.clone()), short].into_iter().flatten();
+        match names.find(|name| is_acted_on(name)) {
+            Some(name) => Self(format!("{name}{HARMLESS}")),
+            None => name,
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -65,6 +81,20 @@ impl fmt::Display for SafeFileName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// Explorer does nothing with this ending. Browsers use it for the same.
+const HARMLESS: &str = ".download";
+
+/// Whether Explorer reads the file merely to show its folder: a shortcut's picture can be on a
+/// stranger's share, and so can what a library or a folder with a class id leads to.
+fn is_acted_on(name: &str) -> bool {
+    let Some((_, ending)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let is_class_id = ending.starts_with('{') && ending.ends_with('}');
+    let known = ["lnk", "url", "scf", "library-ms", "searchconnector-ms"];
+    is_class_id || known.iter().any(|known| ending.eq_ignore_ascii_case(known))
 }
 
 /// Characters a name can't hold, or that would make it read as something it isn't.

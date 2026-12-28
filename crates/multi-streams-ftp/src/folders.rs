@@ -1,10 +1,13 @@
 //! Listing and making folders, and looking whether something is there.
 
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
 use multi_streams_transfer::remote::{RemoteFolder, RemoteInfo};
 use multi_streams_transfer::session::SessionError;
 use multi_streams_types::error::{Error, ErrorKind};
 use multi_streams_types::future::BoxFuture;
-use multi_streams_types::remote::{EntryKind, Listing, RemotePath};
+use multi_streams_types::remote::{EntryKind, Listing, RemoteName, RemotePath};
 use tokio::io::AsyncReadExt;
 
 use crate::command::Command;
@@ -14,6 +17,25 @@ use crate::session::{FtpSession, within};
 
 /// No listing of as many entries as may be is longer.
 const LONGEST_LISTING: u64 = 64 << 20;
+
+/// For how long a listing can show that a name was free. Each new file needs a few looks, and in a
+/// folder with thousands of files each listing takes a while.
+const FRESH_FOR: Duration = Duration::from_secs(5);
+
+/// What was in a folder, and what this session has put there since.
+pub(crate) struct Seen {
+    folder: RemotePath,
+    names: HashSet<RemoteName>,
+    at: Instant,
+}
+
+/// How sure it has to be that nothing is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sure {
+    Now,
+    /// A few seconds ago will do, if the server doesn't say that there is something.
+    Lately,
+}
 
 /// How ftpsrv says that what it was to go into is there, and no folder.
 fn is_a_file(text: &str) -> bool {
@@ -123,6 +145,14 @@ impl FtpSession {
     ///
     /// The size may be missing if the server can't tell the exact one.
     pub(crate) async fn look(&mut self, path: &RemotePath) -> Result<Option<Found>, SessionError> {
+        self.look_for(path, Sure::Now).await
+    }
+
+    pub(crate) async fn look_for(
+        &mut self,
+        path: &RemotePath,
+        sure: Sure,
+    ) -> Result<Option<Found>, SessionError> {
         self.check_path(path)?;
         let Some(parent) = path.parent() else {
             return Ok(Some(Found::folder()));
@@ -191,8 +221,13 @@ impl FtpSession {
             };
         }
         // Not being told a size proves nothing: look at what is in the folder above.
-        let listed = self.read_folder(&parent).await?;
         let name = path.name();
+        if sure == Sure::Lately && self.was_free(&parent, name) {
+            return Ok(None);
+        }
+        let at = Instant::now();
+        self.seen = None;
+        let listed = self.read_folder(&parent).await?;
         let mut entries = listed.listing.entries.iter();
         if let Some(entry) = entries.find(|entry| Some(&entry.name) == name) {
             return Ok(Some(Found {
@@ -209,7 +244,29 @@ impl FtpSession {
             );
             return Err(no(ErrorKind::UnexpectedReply, text));
         }
+        let names = listed.listing.entries.into_iter();
+        self.seen = Some(Seen {
+            folder: parent,
+            names: names.map(|entry| entry.name).collect(),
+            at,
+        });
         Ok(None)
+    }
+
+    fn was_free(&self, folder: &RemotePath, name: Option<&RemoteName>) -> bool {
+        let seen = self.seen.as_ref();
+        let seen = seen.filter(|seen| seen.folder == *folder && seen.at.elapsed() < FRESH_FOR);
+        seen.zip(name)
+            .is_some_and(|(seen, name)| !seen.names.contains(name))
+    }
+
+    /// To be called before anything gets this name.
+    pub(crate) fn puts(&mut self, path: &RemotePath) {
+        if let (Some(seen), Some(name)) = (&mut self.seen, path.name())
+            && path.parent().as_ref() == Some(&seen.folder)
+        {
+            seen.names.insert(name.clone());
+        }
     }
 
     pub(crate) async fn stat_at(
@@ -241,6 +298,7 @@ impl FtpSession {
             return Ok(());
         }
         self.check_path(folder)?;
+        self.puts(folder);
         let reply = self.ask(Command::Mkd(folder)).await?;
         if reply.is_ok() {
             return Ok(());

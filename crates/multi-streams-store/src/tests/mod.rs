@@ -142,6 +142,7 @@ pub fn info(id: DownloadId, status: DownloadStatus) -> DownloadInfo {
         status,
         started_at: 1_766_800_000_000,
         total_paused_ms: 77,
+        failed_at: None,
         scheduled: true,
         networks: vec![
             network("Wi-Fi", NetworkStatus::On),

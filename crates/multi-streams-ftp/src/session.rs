@@ -17,6 +17,7 @@ use tokio::time::{sleep, timeout, timeout_at};
 
 use crate::command::Command;
 use crate::control::Lost;
+use crate::folders::Seen;
 use crate::line::{self, Line};
 use crate::memory::{Server, Servers};
 use crate::refusal::{At, Refusal, broken, no, silent};
@@ -90,6 +91,7 @@ impl FtpRemotes {
             is_stale: false,
             is_mute: false,
             readable: None,
+            seen: None,
         })
     }
 }
@@ -150,6 +152,8 @@ pub(crate) struct FtpSession {
     pub(crate) is_mute: bool,
     /// The last file that etaHEN was seen not to unpack.
     pub(crate) readable: Option<RemotePath>,
+    /// The folder that was listed last to look for a name.
+    pub(crate) seen: Option<Seen>,
 }
 
 impl FtpSession {

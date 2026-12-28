@@ -845,6 +845,54 @@ fn the_same_file_to_the_same_place_is_the_same_upload() {
 }
 
 #[test]
+fn many_asked_for_at_once_wait_in_that_order_and_quitting_is_quick() {
+    const MANY: usize = 300;
+    let rig = Rig::new();
+    let mut app = rig.start();
+    let server = app.server(None);
+    rig.ftp.hold(Some(0));
+    app.at_once(1);
+    let first = app.upload(upload(server, &rig.source("first.pkg", 10), "/data"));
+    app.until_status(first, |status| *status == DownloadStatus::Downloading);
+    // The first of them have the most to read, so that others are done before them.
+    let sizes = (0..MANY).map(|n| 10 + 20_000 * (MANY - n) as u64 / MANY as u64);
+    let sources: Vec<_> = (sizes.enumerate())
+        .map(|(n, size)| rig.source(&format!("{n:03}.pkg"), size))
+        .collect();
+    let asked: Vec<_> = (sources.iter())
+        .map(|source| {
+            let request = upload(server, source, "/data");
+            app.engine.send(Command::StartUpload(Box::new(request)))
+        })
+        .collect();
+    let ids: Vec<_> = (asked.into_iter())
+        .map(|asked| match app.wait(asked) {
+            Ok(Reply::Started(id)) => id,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    app.catch_up();
+    let place = |id: &DownloadId| match app.state().download(*id).unwrap().info.status {
+        DownloadStatus::Queued { place, .. } => place,
+        ref other => panic!("{other:?}"),
+    };
+    let places: Vec<_> = ids.iter().map(place).collect();
+    assert!(places.is_sorted_by(|one, next| one < next), "{places:?}");
+
+    let began = Instant::now();
+    app.quit();
+    let took = began.elapsed();
+    println!("{MANY} in line: quit after {took:?}");
+    let log = rig.log();
+    assert!(!log.contains("without waiting"), "{took:?}: {log}");
+    assert_eq!(rig.manifests().len(), MANY + 1);
+    let mut app = rig.start();
+    app.catch_up();
+    assert_eq!(app.state().downloads.len(), MANY + 1);
+    app.quit();
+}
+
+#[test]
 fn what_can_not_be_sent_leaves_nothing_behind() {
     let rig = Rig::new();
     let source = rig.source("a.pkg", 10);

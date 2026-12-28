@@ -29,6 +29,16 @@ struct Editing {
     fields: ServerFields,
     folder: Entity<InputState>,
     files_at_once: FilesAtOnce,
+    /// All of it as it was at first.
+    before: (Vec<String>, FilesAtOnce),
+}
+
+impl Editing {
+    fn typed(&self, cx: &App) -> (Vec<String>, FilesAtOnce) {
+        let mut typed = self.fields.typed(cx);
+        typed.push(self.folder.read(cx).value().to_string());
+        (typed, self.files_at_once)
+    }
 }
 
 /// What needs a second click.
@@ -80,6 +90,21 @@ impl ServersPage {
         self.editing.is_some()
     }
 
+    /// Whether something was typed or changed for a server, and not saved.
+    pub fn has_unsaved(&self, cx: &App) -> bool {
+        let editing = self.editing.as_ref();
+        editing.is_some_and(|editing| editing.typed(cx) != editing.before)
+    }
+
+    /// Says so, where it can be seen.
+    pub fn remind(&mut self, cx: &mut Context<Self>) {
+        if let Some(editing) = &self.editing {
+            let text = "This server isn’t saved yet. Save it, or go back to all servers.";
+            self.said = Some((editing.fields.id, Err(text.into())));
+            cx.notify();
+        }
+    }
+
     /// Whether what is typed for a server can be saved now.
     pub fn may_save(&self, cx: &App) -> bool {
         let host = self.editing.as_ref();
@@ -95,11 +120,14 @@ impl ServersPage {
         cx.observe(&folder, |_, _, cx| cx.notify()).detach();
         let fields = ServerFields::new(old.as_ref(), window, cx);
         fields.host.update(cx, |host, cx| host.focus(window, cx));
-        self.editing = Some(Editing {
+        let mut editing = Editing {
             fields,
             folder,
             files_at_once: old.map_or(FilesAtOnce::Auto, |old| old.files_at_once),
-        });
+            before: Default::default(),
+        };
+        editing.before = editing.typed(cx);
+        self.editing = Some(editing);
         self.sure = None;
         self.said = None;
         cx.notify();

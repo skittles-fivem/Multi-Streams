@@ -31,6 +31,65 @@ fn save(folder: &Folder, manifest: &Manifest) {
     assert_eq!(saved, Ok(Saved::Yes));
 }
 
+#[test]
+fn only_what_has_changed_is_written_when_quitting_and_nothing_is_left_out() {
+    let folder = Folder::new();
+    let downloads = &folder.store().downloads;
+    let on_disk = || folder.text(&file(id(1)));
+    let mut manifest = http_manifest(id(1));
+    downloads.save(&manifest, 1, || Ok(())).unwrap();
+    let first = on_disk();
+    // While it runs, a save is always written.
+    manifest.saved_at += 1;
+    downloads.save(&manifest, 2, || Ok(())).unwrap();
+    let second = on_disk();
+    assert_ne!(second, first);
+
+    downloads.save_only_changes();
+    manifest.saved_at += 1;
+    let flush = || panic!("nothing to flush");
+    assert_eq!(downloads.save(&manifest, 3, flush), Ok(Saved::Yes));
+    assert_eq!(on_disk(), second);
+    // An older state still doesn't come after it.
+    assert_eq!(downloads.save(&manifest, 3, || Ok(())), Ok(Saved::Outdated));
+
+    // Whatever changes is written, and most of all what is sealed or only a count.
+    let mut changes: Vec<Manifest> = Vec::new();
+    let mut change = |how: &dyn Fn(&mut Manifest)| {
+        let mut changed = changes.last().unwrap_or(&manifest).clone();
+        how(&mut changed);
+        changes.push(changed);
+    };
+    change(&|manifest| manifest.info.url += "&more=1");
+    change(&|manifest| manifest.request.url += "&more=2");
+    change(&|manifest| manifest.info.bytes_downloaded += 1);
+    change(&|manifest| manifest.progress = SavedBlocks::default());
+    change(&|manifest| manifest.partial_path.push("x"));
+    change(&|manifest| {
+        if let StartSource::Http(source) = &mut manifest.request.source {
+            source.browser = None;
+        }
+    });
+    for (revision, changed) in (4..).zip(&changes) {
+        let before = on_disk();
+        let flushed = std::cell::Cell::new(false);
+        let saved = downloads.save(changed, revision, || {
+            flushed.set(true);
+            Ok(())
+        });
+        assert_eq!(saved, Ok(Saved::Yes));
+        assert!(flushed.get());
+        assert_ne!(on_disk(), before, "change {revision}");
+    }
+    // One that failed isn't taken for one that is there.
+    manifest.saved_at += 1;
+    let refused = || Err(Error::other("the disk"));
+    assert!(downloads.save(&manifest, 20, refused).is_err());
+    let before = on_disk();
+    downloads.save(&manifest, 21, || Ok(())).unwrap();
+    assert_ne!(on_disk(), before);
+}
+
 fn load(folder: &Folder) -> FoundDownloads {
     folder.store().downloads.load().unwrap()
 }
@@ -341,6 +400,7 @@ fn every_status_and_kind_of_error_comes_back() {
         },
     ] {
         let mut manifest = http_manifest(id(1));
+        manifest.info.failed_at = matches!(status, DownloadStatus::Failed { .. }).then_some(8);
         manifest.info.status = status;
         assert_eq!(read(&saved_json(&manifest), id(1)), Ok(manifest));
     }

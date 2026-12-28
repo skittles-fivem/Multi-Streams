@@ -158,3 +158,53 @@ fn a_count_never_passes_what_can_be_read_back() {
     folder.store().usage.save(&mut usage).unwrap();
     assert_eq!(used(&load(&folder, NOW), "a"), [(1 << 53) - 1; 3]);
 }
+
+#[test]
+fn a_count_comes_back_with_its_period() {
+    const DAY: i64 = 86_400_000;
+    for days in [60, -900] {
+        let folder = Folder::new();
+        let wrong = NOW + days * DAY;
+        let mut usage = Usage::new(NOW, &utc);
+        usage.add(&net("a"), 700);
+        assert!(usage.roll(wrong, &utc));
+        assert_eq!(used(&usage, "a"), [0; 3]);
+        assert_eq!(usage.networks().count(), 0);
+        usage.add(&net("a"), 5);
+        folder.store().usage.save(&mut usage).unwrap();
+        // Whether it is set right while the app runs, or before the next launch.
+        assert_eq!(used(&load(&folder, NOW), "a"), [700; 3]);
+        assert_eq!(used(&load(&folder, wrong), "a"), [5; 3]);
+        assert!(usage.roll(NOW, &utc));
+        assert_eq!(used(&usage, "a"), [700; 3]);
+        folder.store().usage.save(&mut usage).unwrap();
+        assert_eq!(load(&folder, NOW), usage);
+    }
+}
+
+#[test]
+fn a_launch_with_a_wrong_clock_forgets_no_count() {
+    let folder = Folder::new();
+    folder.write(FILE, saved(1, 2, 3).to_string());
+    let mut usage = load(&folder, NOW + 60 * 86_400_000);
+    assert_eq!(used(&usage, "a"), [0; 3]);
+    folder.store().usage.save(&mut usage).unwrap();
+    assert_eq!(used(&load(&folder, NOW), "a"), [1, 2, 3]);
+}
+
+#[test]
+fn only_a_few_past_periods_are_kept() {
+    let folder = Folder::new();
+    let mut usage = Usage::new(NOW, &utc);
+    for day in 0..400 {
+        usage.roll(NOW + day * 86_400_000, &utc);
+        usage.add(&net("a"), 1);
+    }
+    folder.store().usage.save(&mut usage).unwrap();
+    let file = folder.json(FILE);
+    for period in ["day", "week", "month"] {
+        let past = file["periods"][period]["past"].as_array().unwrap();
+        assert_eq!(past.len(), 4, "{period}");
+    }
+    assert_eq!(load(&folder, NOW + 399 * 86_400_000), usage);
+}

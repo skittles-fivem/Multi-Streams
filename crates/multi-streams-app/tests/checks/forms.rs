@@ -317,6 +317,64 @@ pub async fn links_from_outside_open_the_form(cx: &mut AsyncApp) -> Outcome {
     rig.close()
 }
 
+pub async fn a_link_that_came_behind_settings_shows_once_they_close(cx: &mut AsyncApp) -> Outcome {
+    let mut rig = open(cx).await?;
+    rig.key("ctrl-,").await?;
+    rig.engine.links(vec![pending(1, LINK)]);
+    rig.wait(300).await;
+    check!(rig.has("Button", "Save")?, "the settings are gone");
+    check!(!rig.says("From Firefox")?, "two forms at once");
+    rig.key("escape").await?;
+    rig.wait(500).await;
+    check!(rig.says("From Firefox")?, "no form: {}", rig.told());
+    // And once it is dealt with there is no end of forms.
+    rig.key("escape").await?;
+    rig.wait(500).await;
+    check!(!rig.has("TextInput", "Link")?, "it opens again");
+    rig.close()
+}
+
+pub async fn room_that_is_made_is_noticed(cx: &mut AsyncApp) -> Outcome {
+    let words = "Not enough disk space";
+    let mut rig = open(cx).await?;
+    rig.engine.set_free(Some(1 << 30));
+    new_download(&mut rig, LINK).await?;
+    check!(rig.says(words)?, "it isn't said");
+    rig.wait(5200).await;
+    check!(rig.says(words)?, "it isn't said any more");
+    rig.engine.set_free(Some(500 << 30));
+    rig.wait(5200).await;
+    check!(!rig.says(words)?, "{}", rig.told());
+    rig.commands();
+    rig.click("download").await?;
+    start(&rig)?;
+    rig.close()
+}
+
+/// As on a small screen with large scaling, where the window can't be any higher.
+pub async fn every_part_is_in_reach_in_a_low_window(cx: &mut AsyncApp) -> Outcome {
+    let size = (720, 440);
+    let mut rig = Rig::open(scene::snapshot(), size, cx).await?;
+    let height = rig.with(|window, _| window.viewport_size().height)?;
+    check!(height <= gpui_kit::px(441.), "it is {height:?} high");
+    let is_there = |rig: &mut Rig, part: &str| -> Outcome {
+        let place = rig.place(part)?.ok_or_else(|| format!("no {part}"))?;
+        check!(place.bottom() <= height, "{part} is at {place:?}");
+        Ok(())
+    };
+    is_there(&mut rig, "settings")?;
+    rig.engine.set_free(Some(1 << 30));
+    new_download(&mut rig, LINK).await?;
+    check!(rig.says("Not enough disk space")?, "{}", rig.told());
+    is_there(&mut rig, "download")?;
+    rig.key("escape").await?;
+    rig.wait(300).await;
+    rig.key("ctrl-,").await?;
+    rig.wait(300).await;
+    is_there(&mut rig, "save")?;
+    rig.close()
+}
+
 pub async fn a_changed_link_lets_go_of_the_one_handed_over(cx: &mut AsyncApp) -> Outcome {
     let mut rig = open(cx).await?;
     rig.engine.links(vec![pending(1, LINK)]);

@@ -95,6 +95,22 @@ impl ServerFields {
         }
     }
 
+    /// All that is typed, to tell whether anything has changed.
+    pub fn typed(&self, cx: &App) -> Vec<String> {
+        let fields = [
+            &self.host,
+            &self.port,
+            &self.name,
+            &self.user,
+            &self.password,
+        ];
+        let mut typed: Vec<String> = (fields.into_iter())
+            .map(|field| field.read(cx).value().to_string())
+            .collect();
+        typed.push(self.clear_password.read(cx).to_string());
+        typed
+    }
+
     /// From now on it is a saved one, with this password or none.
     pub fn saved(&mut self, server: ServerView) {
         self.id = Some(server.id);

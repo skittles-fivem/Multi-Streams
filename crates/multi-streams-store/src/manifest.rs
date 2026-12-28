@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use multi_streams_types::error::{Error, ErrorKind};
@@ -135,7 +137,7 @@ impl Manifest {
 
     /// Fails for one that [`Self::read`] would refuse, or read as less than it is: a download that
     /// can't be saved must say so while it runs, not be gone at the next launch.
-    fn write(&self, secrets: &dyn SecretStore) -> Result<Vec<u8>, Error> {
+    fn write(&self, secrets: &dyn SecretStore) -> Result<Written, Error> {
         let refused = |why: &str| {
             let why = format!("This download can’t be saved: {why}");
             Err(Error::new(ErrorKind::InvalidRequest, why))
@@ -147,7 +149,6 @@ impl Manifest {
         let mut object = Object::new();
         let out = &mut object;
         put(out, "version", Some(VERSION));
-        put(out, "savedAt", Some(self.saved_at));
         put(
             out,
             "state",
@@ -183,8 +184,17 @@ impl Manifest {
             );
         }
         put(out, "request", Some(request::write(&self.request)?));
-        links::seal(out, secrets);
         let sign_in = self.browser().map(browser::write);
+        let progress = progress::write(&self.progress);
+        let print = print_of([
+            Value::from(out.clone()).to_string().as_str(),
+            sign_in.as_ref().map_or("", |text| text.reveal()),
+            &progress.to_string(),
+            &self.progress.complete.to_string(),
+            &self.custom_trackers.join("\n"),
+        ]);
+        put(out, "savedAt", Some(self.saved_at));
+        links::seal(out, links::MANIFEST, secrets);
         put(
             out,
             "browser",
@@ -204,13 +214,13 @@ impl Manifest {
             Ok(_) => {}
         }
         let out = &mut object;
-        put(out, "progress", Some(progress::write(&self.progress)));
+        put(out, "progress", Some(progress));
         put(out, "complete", Some(self.progress.complete));
         let bytes = Value::Object(object).to_string().into_bytes();
         if !Limits::MANIFEST.allow(&bytes) {
             return refused("it has too many parts");
         }
-        Ok(bytes)
+        Ok(Written { bytes, print })
     }
 
     /// A manifest of either version, whose id is already known to be `id`. Fails, saying why, when
@@ -220,8 +230,8 @@ impl Manifest {
         is_old: bool,
         secrets: Option<&dyn SecretStore>,
     ) -> Result<Self, &'static str> {
-        let opened = secrets.and_then(|secrets| links::open(manifest, secrets));
-        let manifest = opened.as_ref().map_or(manifest, |opened| &opened.manifest);
+        let opened = secrets.and_then(|secrets| links::open(manifest, links::MANIFEST, secrets));
+        let manifest = opened.as_ref().map_or(manifest, |opened| &opened.record);
         let state = manifest.object("state").ok_or("it has no state")?;
         let saved_at = manifest.millis("savedAt").unwrap_or(0);
         let kind = state
@@ -248,10 +258,7 @@ impl Manifest {
         if opened.as_ref().is_some_and(|opened| opened.is_cut)
             && !matches!(info.status, DownloadStatus::Completed { .. })
         {
-            info.status = DownloadStatus::Failed {
-                error: links::cannot_be_opened(),
-                resumable: true,
-            };
+            info.fail(links::cannot_be_opened(), true, saved_at);
         }
         // Taken for a download, the user's own file would be its partial one. Uploads are of
         // version 9 (see `uploads.rs`).
@@ -448,7 +455,23 @@ enum Found {
 pub(crate) struct Turn {
     /// The state last saved.
     pub revision: Option<u64>,
+    /// What was last saved, as [`print_of`] tells it.
+    print: Option<u64>,
     pub removed: bool,
+}
+
+/// A record as it is written.
+pub(crate) struct Written {
+    pub bytes: Vec<u8>,
+    pub print: u64,
+}
+
+/// Tells records apart by all that is in them, given in parts. To be asked before anything is
+/// sealed, which looks different each time, and without the time of the save.
+pub(crate) fn print_of<'a>(parts: impl IntoIterator<Item = &'a str>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    parts.into_iter().for_each(|part| part.hash(&mut hasher));
+    hasher.finish()
 }
 
 /// The folder of unfinished downloads.
@@ -461,6 +484,7 @@ pub struct Downloads {
     pub(crate) disk: Arc<dyn Disk>,
     secrets: Arc<dyn SecretStore>,
     turns: Mutex<BTreeMap<DownloadId, Arc<Mutex<Turn>>>>,
+    only_changes: AtomicBool,
 }
 
 impl Downloads {
@@ -472,7 +496,14 @@ impl Downloads {
             disk,
             secrets,
             turns: Mutex::default(),
+            only_changes: AtomicBool::new(false),
         }
+    }
+
+    /// From now on a download that is on the disk as it is already, but for the time of its save, is
+    /// not written again. For quitting, when everything is saved once more and nothing runs.
+    pub fn save_only_changes(&self) {
+        self.only_changes.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn folder(&self, id: DownloadId) -> PathBuf {
@@ -500,31 +531,40 @@ impl Downloads {
         revision: u64,
         sync_partial: impl FnOnce() -> Result<(), Error>,
     ) -> Result<Saved, Error> {
-        self.save_bytes(manifest.info.id, revision, || {
-            let bytes = manifest.write(&*self.secrets)?;
-            sync_partial()?;
-            Ok(bytes)
-        })
+        let id = manifest.info.id;
+        self.save_written(
+            id,
+            revision,
+            || manifest.write(&*self.secrets),
+            sync_partial,
+        )
     }
 
-    pub(crate) fn save_bytes(
+    pub(crate) fn save_written(
         &self,
         id: DownloadId,
         revision: u64,
-        bytes: impl FnOnce() -> Result<Vec<u8>, Error>,
+        write: impl FnOnce() -> Result<Written, Error>,
+        sync_partial: impl FnOnce() -> Result<(), Error>,
     ) -> Result<Saved, Error> {
         let turn = self.turn(id);
         let mut turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
         if turn.removed || turn.revision.is_some_and(|saved| saved >= revision) {
             return Ok(Saved::Outdated);
         }
-        let bytes = bytes()?;
+        let Written { bytes, print } = write()?;
+        if self.only_changes.load(Ordering::Relaxed) && turn.print == Some(print) {
+            turn.revision = Some(revision);
+            return Ok(Saved::Yes);
+        }
+        sync_partial()?;
         let folder = self.folder(id);
         let path = folder.join(MANIFEST);
         refuse_link(&folder)
             .and_then(|()| replace_file(&*self.disk, &path, &bytes, MANIFEST_TRIES))
             .map_err(|error| Error::from_disk(&error))?;
         turn.revision = Some(revision);
+        turn.print = Some(print);
         Ok(Saved::Yes)
     }
 

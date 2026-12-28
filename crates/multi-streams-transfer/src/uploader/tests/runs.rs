@@ -78,12 +78,29 @@ fn a_refused_save_stops_it_before_the_mark() {
     assert_eq!(rig.go(), End::AllEnded);
     rig.check_whole("/data/a.pkg");
 
-    // The same for the hashes, which come before the mark.
+    // The same for the hashes, which come before each mark but the first: until then nothing was sent
+    // that they could vouch for.
     let mut rig = Rig::single(random(100_000, 4));
     let gone = Error::new(ErrorKind::DiskFailure, "x");
     rig.hashes.fail_with(Some(gone.clone()));
     assert_eq!(rig.go(), End::Failed(gone));
-    assert_eq!(rig.tricks.handed.load(Ordering::SeqCst), 0);
+    let first = rig.sizes.mark;
+    assert!(rig.tricks.handed.load(Ordering::SeqCst) <= first);
+    assert_eq!(rig.file().sent_mark, first);
+}
+
+/// Many small files wait for the disk more than for anything else.
+#[test]
+fn a_small_file_is_not_saved_more_often_than_it_needs() {
+    let mut rig = Rig::single(random(10_000, 4));
+    assert!(rig.sizes.mark > 10_000);
+    let before = rig.saves;
+    assert_eq!(rig.go(), End::AllEnded);
+    rig.check_whole("/data/a.pkg");
+    // Before it is sent, before it gets its name, and once when the upload is over.
+    let saves = rig.saves - before;
+    assert!(saves <= 3, "{saves} saves");
+    assert_eq!(rig.hashes.syncs(), 0);
 }
 
 #[test]
@@ -435,7 +452,7 @@ fn it_works_at_its_real_sizes() {
     assert_eq!(rig.go(), End::AllEnded);
     rig.check_whole("/data/a.pkg");
     assert_eq!(rig.tricks.handed.load(Ordering::SeqCst), size);
-    assert!(rig.hashes.syncs() >= 2);
+    assert!(rig.hashes.syncs() >= 1);
 }
 
 /// Broken off at 200000, and with this done to the server before it is reached again.
@@ -611,8 +628,10 @@ fn a_login_refused_to_the_second_session_is_not_tried_again_by_the_first() {
 #[test]
 fn a_file_that_waits_for_its_next_mark_is_not_saved_as_if_it_had_ended_well() {
     let mut rig = Rig::single(random(400_000, 14));
-    // The next mark takes long, so all that may be sent is there before it is saved.
-    rig.hashes.sync_takes(Duration::from_millis(60));
+    // The next mark takes long, so all that may be sent is there before it is saved. What it allows
+    // takes a while too, or hardly anybody would see it under way.
+    rig.hashes.sync_takes(Duration::from_millis(400));
+    *rig.tricks.pace.lock().unwrap() = Duration::from_millis(1);
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let own = seen.clone();
     rig.watch = Box::new(move |download| {

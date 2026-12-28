@@ -21,9 +21,10 @@ use crate::session::{ReadEnd, Reads, Session, SessionError, Sessions, SharedEnd,
 use crate::storage::Storage;
 use crate::timings::TransferTimings;
 
-/// Small reads are gathered into one write of this much, for no longer than [`GATHER_FOR`].
+/// Small reads are gathered into one write of this much, for no longer than [`GATHER_FOR`]. Each write
+/// costs a task on another thread, and many slow streams would otherwise make one of every packet.
 const GATHER_BYTES: usize = 128 * 1024;
-const GATHER_FOR: Duration = Duration::from_millis(20);
+const GATHER_FOR: Duration = Duration::from_millis(100);
 /// A stream stops reading while this much waits for the disk.
 const WRITER_BYTES: usize = 512 * 1024;
 /// Writes under way at once, for each download. Each takes a thread while it lasts, and a file has
@@ -87,6 +88,7 @@ pub struct Counts {
     arrived: AtomicU64,
     written: AtomicU64,
     write_waiting: AtomicBool,
+    limit_waiting: AtomicBool,
 }
 
 impl Counts {
@@ -96,6 +98,7 @@ impl Counts {
             arrived: AtomicU64::new(0),
             written: AtomicU64::new(0),
             write_waiting: AtomicBool::new(false),
+            limit_waiting: AtomicBool::new(false),
         }
     }
 
@@ -112,6 +115,11 @@ impl Counts {
     /// The disk, not the server, is what it waits for.
     pub fn write_waiting(&self) -> bool {
         self.write_waiting.load(Ordering::Acquire)
+    }
+
+    /// A speed limit is what it waits for.
+    pub fn limit_waiting(&self) -> bool {
+        self.limit_waiting.load(Ordering::Acquire)
     }
 }
 
@@ -388,7 +396,7 @@ impl Pipe {
     }
 
     /// The next bytes to write, gathered. `None` at the end.
-    async fn next(&self) -> Option<Vec<Bytes>> {
+    async fn next(&self, counts: &Counts) -> Option<Vec<Bytes>> {
         let gather_until = loop {
             {
                 let state = self.lock();
@@ -404,7 +412,8 @@ impl Pipe {
         loop {
             {
                 let state = self.lock();
-                if state.closed || state.held >= GATHER_BYTES {
+                // A reader that waits for the disk brings nothing more until this is written.
+                if state.closed || state.held >= GATHER_BYTES || counts.write_waiting() {
                     break;
                 }
             }
@@ -428,7 +437,7 @@ impl Pipe {
         writes: &Semaphore,
     ) -> Result<(), Error> {
         let mut buffer = Vec::new();
-        while let Some(batch) = self.next().await {
+        while let Some(batch) = self.next(counts).await {
             buffer.clear();
             for bytes in batch {
                 buffer.extend_from_slice(&bytes);
@@ -486,10 +495,28 @@ struct Intake<'a> {
     position: u64,
 }
 
+impl Intake<'_> {
+    async fn wait_for_limit(&self, mut wait: Duration) {
+        if wait.is_zero() {
+            return;
+        }
+        self.counts.limit_waiting.store(true, Ordering::Release);
+        while wait > Duration::ZERO {
+            sleep(wait.min(LIMIT_LOOK)).await;
+            wait = self.limits.take(self.network, 0);
+        }
+        self.counts.limit_waiting.store(false, Ordering::Release);
+    }
+}
+
 impl Sink for Intake<'_> {
+    fn ready(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(self.wait_for_limit(self.limits.take(self.network, 0)))
+    }
+
     fn take(&mut self, mut bytes: Bytes) -> BoxFuture<'_, Result<(), SessionError>> {
         let size = bytes.len() as u64;
-        let mut wait = if size > 0 {
+        let wait = if size > 0 {
             self.limits.take(self.network, size)
         } else {
             Duration::ZERO
@@ -522,11 +549,41 @@ impl Sink for Intake<'_> {
                     self.pipe.drained.notified().await;
                 }
             }
-            while wait > Duration::ZERO {
-                sleep(wait.min(LIMIT_LOOK)).await;
-                wait = self.limits.take(self.network, 0);
-            }
+            self.wait_for_limit(wait).await;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How long the writer gathers with this much in the pipe, and a reader that waits or not.
+    async fn gathers_for(held: usize, reader_waits: bool) -> Duration {
+        let began = Instant::now();
+        let pipe = Pipe::new(began);
+        let counts = Counts::new(u64::MAX);
+        counts.write_waiting.store(reader_waits, Ordering::Release);
+        {
+            let mut state = pipe.lock();
+            state.held = held;
+            state.queue.push_back(vec![0; held].into());
+        }
+        let batch = pipe.next(&counts).await.unwrap();
+        assert_eq!(batch.iter().map(Bytes::len).sum::<usize>(), held);
+        began.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_does_not_gather_while_its_reader_waits_for_it() {
+        // What is left once the write that a full pipe began with is over.
+        assert_eq!(
+            gathers_for(GATHER_BYTES - 1, true).await,
+            Duration::ZERO,
+            "both stand still"
+        );
+        assert!(gathers_for(GATHER_BYTES - 1, false).await >= GATHER_FOR);
+        assert_eq!(gathers_for(GATHER_BYTES, false).await, Duration::ZERO);
     }
 }

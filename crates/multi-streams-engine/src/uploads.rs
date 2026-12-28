@@ -26,7 +26,7 @@ use multi_streams_types::remote::{
 use multi_streams_types::shell::{Toast, ToastClick};
 use multi_streams_types::state::{
     Details, Download, DownloadInfo, DownloadNetwork, DownloadStatus, NetworkStatus, Secret,
-    Transfer,
+    Transfer, UnixMillis,
 };
 use multi_streams_types::transfer::{RunId, SaveTicket, Stop};
 use multi_streams_types::upload::{
@@ -34,13 +34,14 @@ use multi_streams_types::upload::{
     QuestionId, QuestionKind, SourceFile, SourceSummary, UploadDetails, UploadPlan, UploadRequest,
     UploadStep, UploadTransfer, WaitReason, Waiting,
 };
-use tokio::sync::{Mutex as Turn, Notify, watch};
+use tokio::sync::{Notify, watch};
 
 use crate::core::{Core, Runtime, Working, no_such_download, refused};
 use crate::run::next;
 use crate::speeds::clear_speeds;
 use crate::start::new_id;
 use crate::step::step;
+use crate::turns::Turns;
 
 const NO_SUCH_QUESTION: &str = "That question isn’t there any more.";
 
@@ -74,7 +75,7 @@ pub(crate) struct UploadPart {
     pub stopped: Option<Leftover>,
     /// Its record is written by one at a time: what the plan says must be on the disk before the
     /// record that counts on it.
-    pub saving: Rc<Turn<()>>,
+    pub saving: Rc<Turns>,
 }
 
 impl UploadPart {
@@ -371,6 +372,9 @@ impl Core {
         if let Some(same) = self.same_upload(&request.source, &address, &request) {
             return Ok(same);
         }
+        // Many can be on their way at once, and they wait in the order they were asked for in,
+        // whichever is on the disk first.
+        let place = self.last_place();
         let path = request.source.clone();
         let source = self.disk(move || read_source(&path)).await?;
         self.refresh_networks().await;
@@ -419,6 +423,7 @@ impl Core {
             status: DownloadStatus::Paused { since: wall },
             started_at: wall,
             total_paused_ms: 0,
+            failed_at: None,
             scheduled: false,
             networks: networks.collect(),
             speed_history: Default::default(),
@@ -481,20 +486,23 @@ impl Core {
             !state.is_suspending && !state.is_broken
         };
         if goes_on {
-            self.go_on(id, false).await;
+            self.go_on(id, Some(place)).await;
         }
         Ok(id)
     }
 
-    /// Lets an upload run if there is room, else puts it in line.
-    async fn go_on(self: &Rc<Self>, id: DownloadId, first: bool) {
+    /// Lets an upload run if there is room, else puts it in line: at `place`, or first.
+    async fn go_on(self: &Rc<Self>, id: DownloadId, place: Option<UnixMillis>) {
         let has_room = self.has_room(&self.state());
         if has_room {
             self.begin(id);
             self.save_soon(id);
             return;
         }
-        self.enqueue(id, first);
+        match place {
+            Some(place) => self.enqueue_at(id, place),
+            None => self.enqueue(id, true),
+        }
         self.push(id);
         self.save_now(id).await;
         // Its turn may have come while it was saved.
@@ -710,11 +718,15 @@ impl Core {
     /// Saves an upload as it is now. Whether that is on the disk now: `false` for one that is being
     /// stopped for good, or if something is wrong inside Multi Streams.
     pub async fn write_upload(self: &Rc<Self>, id: DownloadId) -> Result<bool, Error> {
-        let turn = self.with(id, |rt| rt.upload.as_ref().map(|u| u.saving.clone()));
-        let Some(turn) = turn.flatten() else {
+        let turns = self.with(id, |rt| rt.upload.as_ref().map(|u| u.saving.clone()));
+        let Some(turns) = turns.flatten() else {
             return Ok(false);
         };
-        let _turn = turn.lock().await;
+        turns.save(async || self.write_upload_now(id).await).await
+    }
+
+    /// With its turn.
+    async fn write_upload_now(self: &Rc<Self>, id: DownloadId) -> Result<bool, Error> {
         if self.state().is_broken {
             return Ok(false);
         }
@@ -907,7 +919,7 @@ impl Core {
             rt.is_paused() && !rt.is_busy && rt.cancel.is_none()
         });
         if is_wanted == Some(true) && !self.state().is_suspending {
-            self.go_on(id, true).await;
+            self.go_on(id, None).await;
         }
         Ok(())
     }
@@ -1211,15 +1223,13 @@ impl Core {
                 if let Err(error) = cleared {
                     self.log(format!("{id} will be removed at the next start: {error}"));
                 }
+                let wall = self.wall();
                 self.with(id, |rt| {
                     rt.cancel = None;
                     if let Some(upload) = &mut rt.upload {
                         upload.stopped = None;
                     }
-                    rt.download.info.status = DownloadStatus::Failed {
-                        error: error.clone(),
-                        resumable: true,
-                    };
+                    rt.download.info.fail(error.clone(), true, wall);
                 });
                 self.push(id);
                 self.save_now(id).await;
@@ -1384,7 +1394,7 @@ impl Core {
         self.push(id);
         drop(turn);
         if !self.state().is_suspending {
-            self.go_on(id, true).await;
+            self.go_on(id, None).await;
         }
         Ok(())
     }

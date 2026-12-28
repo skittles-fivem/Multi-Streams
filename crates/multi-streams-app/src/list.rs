@@ -363,11 +363,7 @@ impl Shell {
             && desk.search().is_empty()
             && !desk.state().history.is_empty();
         let count = desk.listing().count_in(group);
-        let (downloads, uploads) = {
-            let items = desk.items(&ids);
-            let uploads = items.iter().filter(|item| item.is_upload()).count();
-            (items.len() > uploads, uploads > 0)
-        };
+        let (downloads, uploads) = desk.listing().kinds_in(group);
         let title = group.heading(downloads, uploads);
         let tick = Checkbox::new(("tick-group", group as usize))
             .accessibility_label(group.select_all())

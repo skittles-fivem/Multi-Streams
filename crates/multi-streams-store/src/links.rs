@@ -1,5 +1,6 @@
 //! What is secret in a download's links. A login or a signature works for anybody who reads it, so
-//! a manifest holds each link without them, and the whole ones sealed beside it.
+//! a manifest or an entry of the history holds each link without them, and the whole ones sealed
+//! beside it.
 
 use multi_streams_types::error::{Error, ErrorKind};
 use multi_streams_types::format::link_without_login;
@@ -11,13 +12,24 @@ use crate::secret::SecretStore;
 
 const SEALED: &str = "links";
 
-/// Where links are, in the order they are sealed in.
-const PLACES: [(&str, &str); 4] = [
-    ("state", "url"),
-    ("state", "requestedUrl"),
-    ("request", "url"),
-    ("request", "requestedUrl"),
+/// Where a record holds links, in the order they are sealed in.
+type Places = [&'static [&'static str]];
+pub(crate) const MANIFEST: &Places = &[
+    &["state", "url"],
+    &["state", "requestedUrl"],
+    &["request", "url"],
+    &["request", "requestedUrl"],
 ];
+pub(crate) const ENTRY: &Places = &[&["url"], &["requestedUrl"]];
+
+fn at<'a>(record: &'a mut Object, place: &[&str]) -> Option<&'a mut Value> {
+    let (first, rest) = place.split_first()?;
+    let mut value = record.get_mut(*first)?;
+    for key in rest {
+        value = value.get_mut(key)?;
+    }
+    Some(value)
+}
 
 /// A web link's server and path. Any other kind is no secret, or has no part that could go.
 fn cut(link: &str) -> String {
@@ -34,13 +46,24 @@ fn cut(link: &str) -> String {
     link[..end].to_owned()
 }
 
-/// Cuts a manifest's links, and adds the whole ones sealed if that took anything away. If they
-/// can't be sealed they are lost, and the manifest says so.
-pub(crate) fn seal(manifest: &mut Object, secrets: &dyn SecretStore) {
+/// Whether [`seal`] would take anything away.
+pub(crate) fn has_secret(record: &Object, places: &Places) -> bool {
+    places.iter().any(|place| {
+        let mut keys = place.iter();
+        let first = keys.next().and_then(|key| record.get(*key));
+        let link = keys.fold(first, |value, key| value?.get(*key));
+        let link = link.and_then(Value::as_str);
+        link.is_some_and(|link| cut(link) != link)
+    })
+}
+
+/// Cuts a record's links, and adds the whole ones sealed if that took anything away. If they can't
+/// be sealed they are lost, and the record says so.
+pub(crate) fn seal(record: &mut Object, places: &Places, secrets: &dyn SecretStore) {
     let mut whole = Vec::new();
     let mut has_secret = false;
-    for (part, key) in PLACES {
-        let link = manifest.get_mut(part).and_then(|part| part.get_mut(key));
+    for place in places {
+        let link = at(record, place);
         whole.push(link.as_deref().cloned().unwrap_or(Value::Null));
         if let Some(Value::String(link)) = link {
             let short = cut(link);
@@ -51,7 +74,7 @@ pub(crate) fn seal(manifest: &mut Object, secrets: &dyn SecretStore) {
     if has_secret {
         let whole = Secret::new(Value::from(whole).to_string());
         put(
-            manifest,
+            record,
             SEALED,
             Some(secrets.seal(&whole).unwrap_or_default()),
         );
@@ -59,28 +82,33 @@ pub(crate) fn seal(manifest: &mut Object, secrets: &dyn SecretStore) {
 }
 
 pub(crate) struct Opened {
-    pub manifest: Object,
+    pub record: Object,
     /// The whole links are lost, so nobody can go on with these.
     pub is_cut: bool,
 }
 
 /// Puts the whole links back. `None` if nothing was taken from them.
-pub(crate) fn open(manifest: &Object, secrets: &dyn SecretStore) -> Option<Opened> {
-    let sealed = manifest.get(SEALED)?;
-    let mut manifest = manifest.clone();
+pub(crate) fn open(record: &Object, places: &Places, secrets: &dyn SecretStore) -> Option<Opened> {
+    let sealed = record.get(SEALED)?;
+    let mut record = record.clone();
     let whole = (sealed.as_str())
         .and_then(|sealed| secrets.unseal(sealed).ok())
         .and_then(|whole| serde_json::from_str::<Vec<Value>>(whole.reveal()).ok())
-        .filter(|whole| whole.len() == PLACES.len());
+        .filter(|whole| whole.len() == places.len());
     let is_cut = whole.is_none();
-    for ((part, key), link) in PLACES.into_iter().zip(whole.unwrap_or_default()) {
+    for (place, link) in places.iter().zip(whole.unwrap_or_default()) {
         if link.is_string()
-            && let Some(Value::Object(part)) = manifest.get_mut(part)
+            && let Some(cut) = at(&mut record, place)
         {
-            part.insert(key.to_owned(), link);
+            *cut = link;
         }
     }
-    Some(Opened { manifest, is_cut })
+    Some(Opened { record, is_cut })
+}
+
+/// Whether [`seal`] has been here.
+pub(crate) fn is_sealed(record: &Object) -> bool {
+    record.contains_key(SEALED)
 }
 
 pub(crate) fn cannot_be_opened() -> Error {
@@ -92,6 +120,8 @@ pub(crate) fn cannot_be_opened() -> Error {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -107,6 +137,13 @@ mod tests {
             ("", ""),
         ] {
             assert_eq!(cut(link), short);
+            for place in [&["url"][..], &["state", "url"]] {
+                let record = (place.iter().rev())
+                    .fold(Value::from(link), |value, key| json!({ *key: value }));
+                let record = record.as_object().unwrap();
+                assert_eq!(has_secret(record, &[place]), link != short, "{link}");
+            }
         }
+        assert!(!has_secret(&Object::new(), MANIFEST));
     }
 }

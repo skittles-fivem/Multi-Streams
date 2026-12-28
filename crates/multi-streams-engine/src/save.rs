@@ -98,7 +98,7 @@ impl Core {
             let _turn = saving.lock().await;
             let is_saving = core.with(id, |rt| {
                 rt.checkpoint = None;
-                (rt.upload.as_ref()).is_some_and(|upload| upload.saving.try_lock().is_err())
+                (rt.upload.as_ref()).is_some_and(|upload| upload.saving.is_saving())
             });
             if is_saving == Some(true) {
                 // While the disk refuses, a save takes seconds. More of them in line would keep the

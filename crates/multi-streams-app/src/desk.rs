@@ -3,7 +3,7 @@
 //! The engine owns the truth: a [`Mirror`] of it is all that is held here. Nothing here waits. An
 //! answer comes back as a task on the window's thread, and work that blocks goes to another.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU8;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -161,6 +161,7 @@ pub struct Desk {
     /// What was picked and the engine doesn't show yet.
     asked: BTreeMap<DownloadId, Asked>,
     free: Option<u64>,
+    room: Option<Room>,
     flow: FlowTracker,
     /// What was last told aloud: a network that joined, a download that finished.
     news: Option<String>,
@@ -171,6 +172,15 @@ pub struct Desk {
 }
 
 impl EventEmitter<Ask> for Desk {}
+
+/// The last question for the free space. A drive that is off can take long to answer, and each
+/// question keeps a thread of the engine's until then.
+struct Room {
+    folder: PathBuf,
+    is_answered: bool,
+    /// Something has changed since it was asked.
+    is_outdated: bool,
+}
 
 /// How long a speed change stays on screen.
 const NEWS_LASTS: Duration = Duration::from_millis(2000);
@@ -190,6 +200,7 @@ impl Desk {
             working: BTreeMap::new(),
             asked: BTreeMap::new(),
             free: None,
+            room: None,
             flow: FlowTracker::default(),
             news: None,
             news_number: 0,
@@ -291,7 +302,9 @@ impl Desk {
         if current_changed {
             self.follow_flow(cx);
         }
-        if new_room || self.free.is_none() {
+        // Where nothing could be told, only the clock asks again.
+        let is_asked = |room: &Room| room.folder == self.destination();
+        if new_room || !self.room.as_ref().is_some_and(is_asked) {
             self.look_for_room(cx);
         }
         if look_before != look(self) {
@@ -518,7 +531,17 @@ impl Desk {
     }
 
     pub fn items(&self, ids: &[DownloadId]) -> Vec<Item<'_>> {
-        ids.iter().filter_map(|id| self.find(*id)).collect()
+        // Looking for each means going through all there are.
+        const FEW: usize = 8;
+        if ids.len() <= FEW {
+            return ids.iter().filter_map(|id| self.find(*id)).collect();
+        }
+        let state = self.state();
+        let past = state.history.iter().map(Item::Past);
+        // Of two with one id the later stands, which is the live one, as in `find`.
+        let all = past.chain(state.downloads.iter().map(Item::Live));
+        let all: HashMap<_, _> = all.map(|item| (item.info().id, item)).collect();
+        ids.iter().filter_map(|id| all.get(id).copied()).collect()
     }
 
     /// The ticked ones in the order of the list or, with none, the keyboard's row.
@@ -621,7 +644,9 @@ impl Desk {
         if on {
             self.chosen.extend(ids);
         } else {
-            self.chosen.retain(|id| !ids.contains(id));
+            for id in ids {
+                self.chosen.remove(&id);
+            }
         }
         cx.notify();
     }
@@ -681,8 +706,9 @@ impl Desk {
 
     pub fn run(&mut self, action: Action, ids: Vec<DownloadId>, cx: &mut Context<Self>) {
         // It may have moved on since the button was drawn.
-        let fits = |id: &DownloadId| self.find(*id).is_some_and(|item| action.applies_to(item));
-        let ids: Vec<DownloadId> = ids.into_iter().filter(fits).collect();
+        let items = self.items(&ids).into_iter();
+        let fitting = items.filter(|item| action.applies_to(*item));
+        let ids: Vec<DownloadId> = fitting.map(|item| item.info().id).collect();
         let Some(&first) = ids.first() else { return };
         match action {
             Action::Pause => self.run_all(action, ids, Command::Pause, cx),
@@ -896,15 +922,37 @@ impl Desk {
         self.send(Command::RefreshNetworks, "Couldn’t look for networks", cx);
     }
 
-    pub fn look_for_room(&self, cx: &mut Context<Self>) {
-        let answer = self.parts.engine.free_space(self.destination());
+    pub fn look_for_room(&mut self, cx: &mut Context<Self>) {
+        let folder = self.destination();
+        if let Some(room) = &mut self.room
+            && !room.is_answered
+            && room.folder == folder
+        {
+            room.is_outdated = true;
+            return;
+        }
+        self.room = Some(Room {
+            folder: folder.clone(),
+            is_answered: false,
+            is_outdated: false,
+        });
+        let answer = self.parts.engine.free_space(folder.clone());
         cx.spawn(async move |this, cx| {
             // A drive that can't be asked has no number to show.
             let free = answer.await.ok().flatten();
             let _ = this.update(cx, |desk, cx| {
+                // Another folder may have been chosen meanwhile.
+                let Some(room) = desk.room.as_mut().filter(|room| room.folder == folder) else {
+                    return;
+                };
+                room.is_answered = true;
+                let is_outdated = std::mem::take(&mut room.is_outdated);
                 if desk.free != free {
                     desk.free = free;
                     cx.notify();
+                }
+                if is_outdated {
+                    desk.look_for_room(cx);
                 }
             });
         })

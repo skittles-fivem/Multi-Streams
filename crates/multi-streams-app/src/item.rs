@@ -406,7 +406,7 @@ impl<'a> Item<'a> {
 }
 
 /// How long it has been going, its pauses and its waits left out. `None` for one that failed or was
-/// cancelled: nobody noted when.
+/// cancelled.
 pub fn elapsed_seconds(info: &DownloadInfo, wall: UnixMillis) -> Option<f64> {
     let end = match info.status {
         DownloadStatus::Paused { since } | DownloadStatus::Queued { since, .. } => since,

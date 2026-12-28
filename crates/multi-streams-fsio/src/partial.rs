@@ -222,6 +222,9 @@ impl PartialFile {
                 "Download file size does not match the expected size",
             ));
         }
+        // Before it has its name, so that it is never seen under that without the mark, whatever
+        // comes in between.
+        disk::mark_as_downloaded(&self.path);
         file.sync_all().map_err(from_disk)?;
 
         let Place::Staged { folder, name } = &self.place else {
@@ -492,6 +495,31 @@ mod tests {
         file.discard().unwrap();
         assert_eq!(fs::read(&published).unwrap(), bytes(0, LENGTH));
         assert_eq!(folder.names(), ["result.bin"]);
+    }
+
+    #[test]
+    fn a_finished_file_says_that_it_came_from_the_internet() {
+        let zone_of = |path: &Path| {
+            let mut stream = path.as_os_str().to_owned();
+            stream.push(":Zone.Identifier");
+            fs::read_to_string(stream)
+        };
+        const ZONE: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
+        let folder = TestFolder::new();
+        let file = reserve(&folder, "setup.exe");
+        file.write_at(0, b"MZ").unwrap();
+        let published = file
+            .publish(Some(2), |_| {
+                // So that a crash right after the rename changes nothing about it.
+                assert_eq!(zone_of(file.path()).unwrap(), ZONE);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(zone_of(&published).unwrap(), ZONE);
+        assert_eq!(fs::read(&published).unwrap(), b"MZ");
+        assert_eq!(identity_of(&published).unwrap(), *file.identity());
+        assert!(was_published(&published, file.identity(), Some(2)).unwrap());
+        assert_eq!(folder.names(), ["setup.exe"]);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ElementExt as _;
@@ -23,7 +24,7 @@ use multi_streams_types::ids::{DownloadId, NetworkId};
 use multi_streams_types::settings::SettingsPatch;
 use multi_streams_types::state::{DownloadStatus, HttpSource, StartRequest, StartSource, Streams};
 
-use super::{Form, found, labelled, open_form};
+use super::{Form, found, labelled, open_form, room_for_parts};
 use crate::desk::{Desk, is_empty, web_link};
 use crate::details::{stream_choice, stream_choices};
 use crate::item::plain;
@@ -76,6 +77,8 @@ pub struct NewDownload {
     /// It was picked here, so it is remembered.
     own_folder: bool,
     free: Option<u64>,
+    /// The folder the engine is being asked about.
+    asked_room: Option<PathBuf>,
     /// What the user changed about the networks here.
     switched: BTreeMap<NetworkId, bool>,
     /// The one a download of a single stream takes.
@@ -85,8 +88,12 @@ pub struct NewDownload {
     starting: bool,
     error: Option<String>,
     _look: Task<()>,
+    _clock: Task<()>,
     _watch: Vec<Subscription>,
 }
+
+/// While there is too little room, it is looked at again this often.
+const ROOM_CLOCK: Duration = Duration::from_secs(5);
 
 impl Shell {
     pub(crate) fn open_new_download(
@@ -192,7 +199,26 @@ impl NewDownload {
             }),
             // The networks and their limits show as they are now.
             cx.observe(&desk, |_, _, cx| cx.notify()),
+            // The user may come from making room.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.ask_for_room(cx);
+                }
+            }),
         ];
+        let clock = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(ROOM_CLOCK).await;
+                let going = this.update(cx, |this, cx| {
+                    if this.lacks_room().is_some() {
+                        this.ask_for_room(cx);
+                    }
+                });
+                if going.is_err() {
+                    return;
+                }
+            }
+        });
         let mut form = Self {
             desk,
             shell,
@@ -209,6 +235,7 @@ impl NewDownload {
             folder,
             own_folder: false,
             free: None,
+            asked_room: None,
             switched: BTreeMap::new(),
             only: None,
             streams: Streams::Auto,
@@ -216,6 +243,7 @@ impl NewDownload {
             starting: false,
             error: None,
             _look: Task::ready(()),
+            _clock: clock,
             _watch: watch,
         };
         form.look_for_room(cx);
@@ -353,15 +381,28 @@ impl NewDownload {
 
     // --- where to and over what -----------------------------------------------------------------
 
+    /// For another folder: what is known is of the one before.
     fn look_for_room(&mut self, cx: &mut Context<Self>) {
         self.free = None;
+        self.ask_for_room(cx);
+    }
+
+    /// Once more. Until the answer, what was known stands.
+    fn ask_for_room(&mut self, cx: &mut Context<Self>) {
         let folder = self.folder.clone();
+        if self.asked_room.as_ref() == Some(&folder) {
+            return;
+        }
+        self.asked_room = Some(folder.clone());
         let answer = self.desk.read(cx).parts().engine.free_space(folder.clone());
         cx.spawn(async move |this, cx| {
             // A drive that can't say is not a reason to refuse the download.
             let free = answer.await.ok().flatten();
             let _ = this.update(cx, |this, cx| {
-                if this.folder == folder {
+                if this.asked_room.as_ref() == Some(&folder) {
+                    this.asked_room = None;
+                }
+                if this.folder == folder && this.free != free {
                     this.free = free;
                     cx.notify();
                 }
@@ -1030,12 +1071,13 @@ impl Render for NewDownload {
             .disabled(!self.may_start(cx))
             .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)));
         let warnings = self.warnings(cx).join(" ");
+        let extras = usize::from(!warnings.is_empty()) + usize::from(self.error.is_some());
         column()
             .gap(px(12.))
             .text_size(look.text)
             .child(
                 scroller("new-download-parts")
-                    .max_h(px(430.))
+                    .max_h(room_for_parts(430., extras, window))
                     // Room for the focus rings at the edges.
                     .p(px(3.))
                     .pr(px(16.))

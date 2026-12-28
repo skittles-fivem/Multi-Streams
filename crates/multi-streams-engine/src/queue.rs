@@ -38,24 +38,37 @@ fn in_line(state: &State) -> Vec<DownloadId> {
 impl Core {
     /// Puts a download in line, first or last.
     pub fn enqueue(&self, id: DownloadId, first: bool) {
-        let wall = self.wall();
-        let mut state = self.state();
-        let others = state.downloads.values();
-        let others = others.filter(|rt| rt.download.id() != id).filter_map(place);
-        let new_place: UnixMillis = if first {
+        let new_place = if first {
+            let wall = self.wall();
+            let state = self.state();
+            let others = state.downloads.values();
+            let others = others.filter(|rt| rt.download.id() != id).filter_map(place);
             others.fold(wall, i64::min).saturating_sub(1)
         } else {
-            others.fold(wall, |last, other| last.max(other.saturating_add(1)))
+            self.last_place()
         };
+        self.enqueue_at(id, new_place);
+    }
+
+    /// The place behind all others, those included that were given away and not taken yet.
+    pub fn last_place(&self) -> UnixMillis {
+        let wall = self.wall();
+        let mut state = self.state();
+        let taken = state.downloads.values().filter_map(place);
+        let last = taken.fold(state.last_place, i64::max);
+        state.last_place = wall.max(last.saturating_add(1));
+        state.last_place
+    }
+
+    pub fn enqueue_at(&self, id: DownloadId, new_place: UnixMillis) {
+        let wall = self.wall();
+        let mut state = self.state();
         let is_scheduled = state.settings.download_schedule.enabled;
         let Some(runtime) = state.downloads.get_mut(&id) else {
             return;
         };
         let info = &mut runtime.download.info;
-        let since = match info.status {
-            DownloadStatus::Paused { since } | DownloadStatus::Queued { since, .. } => since,
-            _ => wall,
-        };
+        let since = info.stopped_at().unwrap_or(wall);
         info.status = DownloadStatus::Queued {
             place: new_place,
             since,

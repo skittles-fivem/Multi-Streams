@@ -24,7 +24,35 @@ pub fn file_name_from_response(disposition: Option<&[u8]>, url_path: &str) -> Sa
         // A malformed escape: the raw name still names the file well enough.
         percent_decode(segment).unwrap_or_else(|| segment.to_owned())
     });
-    SafeFileName::new(&name)
+    SafeFileName::from_server(&name)
+}
+
+/// The name with the endings of what the file is packed in, by its `Content-Encoding`, in the order
+/// that was done. It is saved as it comes, and under its plain name nobody would know what it is.
+pub fn packed_name(name: SafeFileName, encodings: &str) -> SafeFileName {
+    let mut packed = name.as_str().to_owned();
+    for encoding in encodings.split(',') {
+        let (ending, own): (_, &[&str]) = match encoding.trim().to_ascii_lowercase().as_str() {
+            "gzip" | "x-gzip" => (".gz", &[".tgz", ".svgz", ".gzip"]),
+            "br" => (".br", &[]),
+            "zstd" => (".zst", &[".tzst"]),
+            "deflate" => (".deflate", &[]),
+            _ => continue,
+        };
+        let is_named = |ending: &&str| {
+            let front = packed.len().checked_sub(ending.len());
+            let last = front.and_then(|front| packed.get(front..));
+            last.is_some_and(|last| last.eq_ignore_ascii_case(ending))
+        };
+        // Many servers send an archive that was one all along like this.
+        if !own.iter().chain([&ending]).any(is_named) {
+            packed.push_str(ending);
+        }
+    }
+    match packed == name.as_str() {
+        true => name,
+        false => SafeFileName::from_server(&packed),
+    }
 }
 
 /// What a header's bytes were read as.
@@ -454,6 +482,48 @@ mod tests {
         assert_eq!(named(None, "/a/..%2F..%5Cevil.exe"), ".._.._evil.exe");
         for nothing in ["", "/", "///", "/%2E%2E", "/.", "/%20"] {
             assert_eq!(named(None, nothing), "download", "{nothing:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_explorer_acts_on_is_made_harmless() {
+        let named = |name: &str| {
+            let header = format!("attachment; filename=\"{name}\"");
+            file_name_from_response(Some(header.as_bytes()), "/movie.zip").into_string()
+        };
+        for name in [
+            "movie.lnk",
+            "movie.URL",
+            "movie.mp4.scf",
+            "x.library-ms",
+            "x.searchConnector-ms",
+            "x.{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+        ] {
+            assert_eq!(named(name), format!("{name}.download"));
+            // Windows drops what is after the ending.
+            assert_eq!(named(&format!("{name}. .")), format!("{name}.download"));
+        }
+        assert_eq!(named("Desktop.ini"), "_Desktop.ini");
+        assert_eq!(
+            file_name_from_response(None, "/a/movie.lnk").as_str(),
+            "movie.lnk.download"
+        );
+        for name in ["movie.mp4", "lnk", "url.zip", "my desktop.ini", "a.lnk.txt"] {
+            assert_eq!(named(name), name);
+        }
+    }
+
+    #[test]
+    fn shortening_a_name_uncovers_no_ending_that_explorer_acts_on() {
+        use multi_streams_fsio::names::{CandidateNames, NameUse};
+        for length in 200..260 {
+            let long = format!("{}.lnk {}", "a".repeat(length), "b".repeat(200));
+            let name = file_name_from_response(Some(format!("a; filename={long}").as_bytes()), "");
+            // As it is reserved. Publishing cuts nothing more off that.
+            let saved = CandidateNames::new(name, NameUse::PartialFile);
+            for name in saved.iter().take(2) {
+                assert!(!name.ends_with(".lnk"), "{length}: {name}");
+            }
         }
     }
 

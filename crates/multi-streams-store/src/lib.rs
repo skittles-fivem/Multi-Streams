@@ -104,7 +104,7 @@ impl Store {
         json_file::clear_temporaries(&*disk, folder);
         Ok(Self {
             settings: SettingsStore::new(folder, secrets.clone(), disk.clone()),
-            history: HistoryStore::new(folder, disk.clone()),
+            history: HistoryStore::new(folder, secrets.clone(), disk.clone()),
             usage: UsageStore::new(folder, disk.clone()),
             servers: ServerStore::new(folder, secrets.clone(), disk.clone()),
             downloads: Downloads::new(folder, secrets, disk),

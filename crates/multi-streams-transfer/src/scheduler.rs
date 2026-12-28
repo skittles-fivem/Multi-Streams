@@ -36,6 +36,8 @@ pub struct AttemptView {
     pub network: NetworkId,
     /// When its request was sent.
     pub started_at: Instant,
+    /// Since when nothing has come in, though no speed limit kept it from reading.
+    pub quiet_since: Instant,
     /// Where its part begins, as an offset into the block.
     pub start: u64,
     /// Where its part stops, exclusive. `None` runs to the end of the block, wherever that is, and
@@ -119,6 +121,9 @@ pub struct Requester<'a> {
     /// How fast it fetched its last block, in bytes a second, if it has finished one. Without it, a
     /// block is only raced once its attempts need `hedge_after` more.
     pub speed: Option<f64>,
+    /// A speed limit sets the pace over its network. A split would bring nothing sooner, nor would a
+    /// hedge unless the holder's connection is dead, and what is fetched twice comes off the limit.
+    pub is_held_up: bool,
 }
 
 /// What a stream is to do. `block` is the block's index.
@@ -167,13 +172,15 @@ pub fn pick_work(
         return Some(gap);
     }
     // The rest is only for when everything left is already being fetched, and the disk has room for
-    // more writes. A block can still be waiting here: one this network has to leave to another.
+    // more. A block can still be waiting here: one this network has to leave to another.
     if state.disk_behind || state.blocks.iter().any(is_waiting) {
         return None;
     }
-    next_hedge(state, who, now, policy)
-        .map(|block| Work::Hedge { block })
-        .or_else(|| next_split(state, who.network, policy.min_split_bytes?))
+    let hedge = next_hedge(state, who, now, policy).map(|block| Work::Hedge { block });
+    if who.is_held_up {
+        return hedge;
+    }
+    hedge.or_else(|| next_split(state, who.network, policy.min_split_bytes?))
 }
 
 /// Where an attempt starting `from` bytes into `block` stops: where the next part someone is
@@ -360,6 +367,13 @@ fn hedge_eta(
     }) {
         return None;
     }
+    // Under a speed limit a slow one is only waiting its turn. One that has gone quiet isn't.
+    let is_quiet = |attempt: &AttemptView| {
+        now.saturating_duration_since(attempt.quiet_since) >= policy.hedge_after
+    };
+    if who.is_held_up && !racing().all(is_quiet) {
+        return None;
+    }
 
     let remaining = primary
         .end
@@ -498,6 +512,7 @@ mod tests {
         hedges_used: BTreeMap<usize, u32>,
         segments: BTreeMap<usize, Vec<Segment>>,
         disk_behind: bool,
+        is_held_up: bool,
     }
 
     impl Situation {
@@ -512,6 +527,7 @@ mod tests {
                 hedges_used: BTreeMap::new(),
                 segments: BTreeMap::new(),
                 disk_behind: false,
+                is_held_up: false,
             }
         }
 
@@ -549,6 +565,7 @@ mod tests {
                 stream: StreamId(stream),
                 network: network.into(),
                 started_at: self.now - Duration::from_secs(10),
+                quiet_since: self.now,
                 start: 0,
                 end: None,
                 network_received: 0,
@@ -599,6 +616,11 @@ mod tests {
             self
         }
 
+        fn held_up(mut self) -> Self {
+            self.is_held_up = true;
+            self
+        }
+
         fn disk_behind(mut self) -> Self {
             self.disk_behind = true;
             self
@@ -624,6 +646,7 @@ mod tests {
                 stream: StreamId(id),
                 network: &network.into(),
                 speed,
+                is_held_up: self.is_held_up,
             };
             pick_work(&state, who, self.now, policy)
         }
@@ -984,6 +1007,38 @@ mod tests {
         .attempt(0, 0, "a", Primary);
         assert_eq!(s.clone().disk_behind().pick(1, "b"), None);
         assert_eq!(s.pick(1, "b"), hedge(0));
+    }
+
+    #[test]
+    fn while_a_limit_holds_its_network_up_a_stream_takes_what_is_free_and_races_and_splits_nothing()
+    {
+        let s = laggard(0.0);
+        assert_eq!(s.pick(1, "a"), hedge(0));
+        assert_eq!(s.clone().held_up().pick(1, "a"), None);
+        let s = capped().part(0, 0, WHOLE, 0, Primary);
+        assert!(s.pick(1, "b").is_some());
+        assert_eq!(s.clone().held_up().pick(1, "b"), None);
+        let s = laggard(0.0).blocks(vec![block(0, Downloading, 0), block(1, Pending, 0)]);
+        assert!(s.held_up().pick(1, "a").is_some());
+    }
+
+    #[test]
+    fn under_a_limit_only_a_holder_that_has_gone_quiet_is_raced() {
+        let quiet_for = |speed, seconds| {
+            let s = laggard(speed).held_up();
+            let now = s.now;
+            s.but(|held| held.quiet_since = now - Duration::from_secs(seconds))
+        };
+        assert_eq!(quiet_for(0.0, 4).pick(1, "a"), None);
+        assert_eq!(quiet_for(0.0, 5).pick(1, "a"), hedge(0));
+        // Another is at it already, and gets something.
+        let raced = quiet_for(0.0, 5).attempt(0, 2, "a", Hedge);
+        assert_eq!(raced.pick(1, "a"), None);
+        // Never a split.
+        let whole = capped().held_up().part(0, 0, WHOLE, 0, Primary);
+        let now = whole.now;
+        let whole = whole.but(|held| held.quiet_since = now - Duration::from_secs(9));
+        assert_eq!(whole.split(), None);
     }
 
     // --- e2e/scheduler.spec.ts, splitting what is left ---

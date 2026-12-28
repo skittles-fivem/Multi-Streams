@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{self, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,7 @@ const LARGEST: usize = 512 * 1024;
 /// Drop it last when quitting: the next copy may start as soon as it is gone.
 pub struct Instance {
     stop: Arc<Signal>,
+    is_ending: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -98,14 +100,23 @@ impl Instance {
 
     fn first(pipe: Pipe, events: OnShellEvent) -> io::Result<Self> {
         let stop = Arc::new(Signal::lasting()?);
-        let stopped = stop.clone();
+        let is_ending = Arc::new(AtomicBool::new(false));
+        let (stopped, ends) = (stop.clone(), is_ending.clone());
         let thread = thread::Builder::new()
             .name("multi-streams-instance".to_owned())
-            .spawn(move || serve(&pipe, &stopped, &events))?;
+            .spawn(move || serve(&pipe, &stopped, &ends, &events))?;
         Ok(Self {
             stop,
+            is_ending,
             thread: Some(thread),
         })
+    }
+
+    /// For when quitting begins. From then on later copies are given no answer, as nobody would act
+    /// on what they hand over. They wait, and the first to find this one gone takes its place.
+    pub fn stop_answering(&self) -> impl Fn() + 'static {
+        let is_ending = self.is_ending.clone();
+        move || is_ending.store(true, Ordering::SeqCst)
     }
 }
 
@@ -159,12 +170,12 @@ fn fnv(bytes: &[u8]) -> u128 {
         })
 }
 
-fn serve(pipe: &Pipe, stop: &Signal, events: &OnShellEvent) {
+fn serve(pipe: &Pipe, stop: &Signal, is_ending: &AtomicBool, events: &OnShellEvent) {
     loop {
         match pipe.accept(stop) {
             Ok(()) => {
                 // Whoever says something else, or nothing, is only sent away.
-                let _ = welcome(pipe, stop, events);
+                let _ = welcome(pipe, stop, is_ending, events);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => return,
             // Such as a visitor who left before we looked. Never in a tight loop.
@@ -174,7 +185,12 @@ fn serve(pipe: &Pipe, stop: &Signal, events: &OnShellEvent) {
     }
 }
 
-fn welcome(pipe: &Pipe, stop: &Signal, events: &OnShellEvent) -> io::Result<()> {
+fn welcome(
+    pipe: &Pipe,
+    stop: &Signal,
+    is_ending: &AtomicBool,
+    events: &OnShellEvent,
+) -> io::Result<()> {
     let until = Instant::now() + VISIT;
     let mut head = [0; 8];
     read_exact(pipe, &mut head, until, stop)?;
@@ -185,6 +201,9 @@ fn welcome(pipe: &Pipe, stop: &Signal, events: &OnShellEvent) -> io::Result<()> 
     let mut body = vec![0; length];
     read_exact(pipe, &mut body, until, stop)?;
     let arguments = unpack(&body).ok_or(io::ErrorKind::InvalidData)?;
+    if is_ending.load(Ordering::SeqCst) {
+        return Err(io::ErrorKind::ConnectionAborted.into());
+    }
     tell(events, ShellEvent::SecondLaunch(arguments));
     pipe.write_all(&[RECEIVED], until, Some(stop))?;
     // Ending the visit would throw away what hasn't been read: wait for them to go.

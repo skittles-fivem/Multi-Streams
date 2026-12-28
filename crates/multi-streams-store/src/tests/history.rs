@@ -1,5 +1,6 @@
 use std::fs;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 
 use multi_streams_types::ids::DownloadId;
 use multi_streams_types::state::{DownloadStatus, FinishedDownload};
@@ -7,6 +8,7 @@ use serde_json::{Value, json};
 
 use super::{Folder, every_kind, id, info, odd_values};
 use crate::Notice;
+use crate::secret::tests::FakeSecrets;
 
 const FILE: &str = "history.json";
 
@@ -71,6 +73,51 @@ fn a_login_does_not_outlive_its_download() {
     assert!(!folder.text(FILE).contains("hunter2"));
     let found = store.history.find(id(1)).value.unwrap();
     assert_eq!(found.info.url, "https://h.test/f?id=5");
+}
+
+#[test]
+fn a_signed_link_is_not_readable_in_the_history() {
+    let folder = Folder::new();
+    let secrets = Arc::<FakeSecrets>::default();
+    let store = folder.store_with(&secrets);
+    let mut entry = finished(1);
+    entry.info.url = "https://h.test/f.zip?sig=TOPSECRET".into();
+    if let multi_streams_types::state::Details::Http(http) = &mut entry.details {
+        http.requested_url = Some("https://h.test/get?key=ALSOSECRET".into());
+    }
+    let is_readable = || {
+        let text = folder.text(FILE);
+        assert!(text.contains("https://h.test/f.zip"));
+        text.contains("?sig=TOPSECRET") || text.contains("?key=ALSOSECRET")
+    };
+    store.history.add(&entry).unwrap();
+    assert!(!is_readable());
+    assert_eq!(store.history.find(id(1)).value.unwrap(), entry);
+    assert_eq!(store.history.list().value, [entry.clone()]);
+
+    // In a session that can't open them, there is still an entry, and nothing is lost by a change.
+    secrets.works.store(false, Relaxed);
+    let found = store.history.find(id(1)).value.unwrap();
+    assert_eq!(found.info.url, "https://h.test/f.zip");
+    store.history.remove(&[id(9)]).unwrap();
+    store.history.add(&finished(2)).unwrap();
+    secrets.works.store(true, Relaxed);
+    assert_eq!(store.history.find(id(1)).value.unwrap(), entry);
+
+    // One that an earlier version saved is sealed as soon as anything changes, if it can be.
+    let mut old = folder.json(FILE)[1].clone();
+    old.as_object_mut().unwrap().remove("links");
+    old["url"] = json!(entry.info.url);
+    old["requestedUrl"] = json!("https://h.test/get?key=ALSOSECRET");
+    folder.write(FILE, json!([old]).to_string());
+    assert_eq!(store.history.find(id(1)).value.unwrap(), entry);
+    secrets.works.store(false, Relaxed);
+    store.history.add(&finished(2)).unwrap();
+    assert!(is_readable());
+    secrets.works.store(true, Relaxed);
+    store.history.remove(&[id(2)]).unwrap();
+    assert!(!is_readable());
+    assert_eq!(store.history.find(id(1)).value.unwrap(), entry);
 }
 
 #[test]

@@ -1,0 +1,105 @@
+# Checks every change, builds the program, and puts it on the Releases page for a tag such as v0.1.0.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Tests
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked --no-fail-fast
+
+  build:
+    name: Program
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build
+        run: cargo build --release --locked -p multi-streams-app
+      - name: Collect the files
+        run: |
+          mkdir out
+          cp target/release/multi-streams.exe LICENSE out/
+          cd out && sha256sum multi-streams.exe | tee multi-streams.exe.sha256
+      - name: Try the finished program
+        run: |
+          export MULTI_STREAMS_TEST_PROGRAM="$(cygpath -w "$PWD/out/multi-streams.exe")"
+          cargo test --locked -p multi-streams-app --test real
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: multi-streams-windows-x64
+          path: out/
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Get the program
+        run: gh run download "$GITHUB_RUN_ID" --name multi-streams-windows-x64 --dir out
+      - name: Check it
+        run: cd out && sha256sum --check multi-streams.exe.sha256
+      - name: Publish
+        run: |
+          cat > notes.md <<'NOTES'
+          Web downloads and FTP uploads for 64-bit Windows. Nothing gets installed: download `multi-streams.exe` and open it.
+
+          - The program isn't code-signed, so SmartScreen may warn about it. `multi-streams.exe.sha256` has the checksum.
+          - It hasn't been tried on a real PS5 yet, so start with a small file.
+          NOTES
+          gh release create "$TAG" out/multi-streams.exe out/multi-streams.exe.sha256 out/LICENSE \
+            --verify-tag --title "Multi Streams $TAG" --notes-file notes.md

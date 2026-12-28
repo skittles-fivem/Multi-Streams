@@ -98,6 +98,10 @@ impl FakeServer {
         lock(&self.0).faults.clear();
     }
 
+    pub fn is_software(&self, software: ServerSoftware) {
+        lock(&self.0).greeting.software = software;
+    }
+
     /// From now on only this login gets in.
     pub fn wants(&self, login: ServerLogin) {
         lock(&self.0).password = Some(login);

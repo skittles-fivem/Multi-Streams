@@ -79,7 +79,7 @@ pub struct Rig {
     pub hashes: Arc<FakeHashes>,
     pub limits: Arc<FakeLimits>,
     pub timings: UploadTimings,
-    sizes: Sizes,
+    pub sizes: Sizes,
     /// On the disk: the upload and its plan.
     disk: (Download, UploadPlan),
     pub download: Download,

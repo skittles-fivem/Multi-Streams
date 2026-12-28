@@ -18,12 +18,14 @@ use multi_streams_types::schedule::{TimeStyle, TimeZone};
 use multi_streams_types::shell::Shell;
 use multi_streams_windows::{
     AppIdentity, Instance, Launch, LinkHandling, LocalZone, StartWithWindows, WindowsShell,
+    load_only_from_windows,
 };
 
 /// How long after the last key a pasted link is looked at.
 const PROBE_AFTER: Duration = Duration::from_millis(600);
 
 fn main() -> ExitCode {
+    load_only_from_windows();
     match start() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -56,7 +58,7 @@ fn start() -> Result<(), Error> {
     let mailbox = Mailbox::default();
 
     // First of all, and let go of last: only one copy may touch the data folder.
-    let _only = match Instance::claim(&identity, &data, &arguments, mailbox.listener())? {
+    let only = match Instance::claim(&identity, &data, &arguments, mailbox.listener())? {
         Launch::First(instance) => instance,
         Launch::Second => return Ok(()),
     };
@@ -101,6 +103,7 @@ fn start() -> Result<(), Error> {
         tray: Some(identity),
         arguments,
         show: true,
+        quitting: Box::new(only.stop_answering()),
     });
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! The manager, with a pretend HTTP engine, networks, desktop and clock, but a real disk.
 
 mod chaos;
+mod clock;
 mod crash;
 mod disk;
 mod life;

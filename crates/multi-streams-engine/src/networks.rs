@@ -30,19 +30,22 @@ enum Verdict {
 
 /// Brings the list of networks up to date with those there are.
 pub(crate) fn list_networks(runtime: &mut Runtime, present: &[NetworkInterface]) {
-    let is_live = runtime.is_running();
+    // Until a run is over, what its networks brought can still come to be counted, also after a stop.
+    let run = runtime.run.as_ref();
     let streams = match &runtime.download.transfer {
-        Transfer::Http(http) if is_live => &http.streams[..],
-        Transfer::Upload(upload) if is_live => &upload.streams[..],
+        Transfer::Http(http) if run.is_some() => &http.streams[..],
+        Transfer::Upload(upload) if run.is_some() => &upload.streams[..],
         _ => &[],
     };
     let live = streams.iter().filter(|stream| {
-        !matches!(
-            stream.status,
-            StreamStatus::Completed | StreamStatus::Cancelled
-        )
+        run.is_some_and(|run| run.is_stopped)
+            || !matches!(
+                stream.status,
+                StreamStatus::Completed | StreamStatus::Cancelled
+            )
     });
-    let in_use: BTreeSet<_> = live.map(|stream| stream.network.clone()).collect();
+    let mut in_use: BTreeSet<_> = live.map(|stream| stream.network.clone()).collect();
+    in_use.extend(run.into_iter().flat_map(|run| run.meters.networks_used()));
     let there: BTreeMap<_, _> = present.iter().map(|n| (&n.id, n)).collect();
     let networks = &mut runtime.download.info.networks;
     networks.retain(|network| {
@@ -338,5 +341,78 @@ impl Core {
         self.wake(&NetworkFilter::All, true);
         self.look_again(None);
         self.refresh_networks().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use multi_streams_types::ids::StreamId;
+    use multi_streams_types::state::Stream;
+    use multi_streams_types::transfer::{Arrived, RunId};
+
+    use super::*;
+    use crate::core::LiveRun;
+    use crate::speeds::Meters;
+
+    /// Whether a network that is gone and switched off stays on the list, with a stream like this and
+    /// so many bytes that came over it in this run.
+    fn stays(is_stopped: bool, stream: Option<StreamStatus>, bytes: u64) -> bool {
+        let gone = NetworkId::from("Gone");
+        let mut download = multi_streams_types::fakes::download(1, 0);
+        let network = multi_streams_net::fakes::network("Gone", 9);
+        download.info.networks = vec![DownloadNetwork::new(&network, false)];
+        let Transfer::Http(http) = &mut download.transfer else {
+            unreachable!()
+        };
+        http.streams = (stream.into_iter())
+            .map(|status| Stream {
+                status,
+                ..Stream::new(StreamId(1), gone.clone())
+            })
+            .collect();
+        let mut runtime = Runtime::new(
+            download,
+            StartRequest {
+                url: String::new(),
+                destination_dir: Default::default(),
+                suggested_file_name: String::new(),
+                total_bytes: 0,
+                networks: Vec::new(),
+                source: StartSource::Http(Default::default()),
+            },
+            Default::default(),
+        );
+        let mut meters = Meters::new(Instant::now());
+        meters.arrived(&Arrived {
+            stream: StreamId(1),
+            network: gone.clone(),
+            bytes,
+        });
+        runtime.run = Some(LiveRun {
+            id: RunId(1),
+            meters,
+            is_stopped,
+            is_broken: false,
+        });
+        list_networks(&mut runtime, &[]);
+        let stays = !runtime.download.info.networks.is_empty();
+        runtime.run = None;
+        list_networks(&mut runtime, &[]);
+        assert!(runtime.download.info.networks.is_empty(), "the run is over");
+        stays
+    }
+
+    #[test]
+    fn a_network_that_may_still_bring_a_run_something_stays_on_its_list() {
+        assert!(stays(false, Some(StreamStatus::Pending), 0));
+        // Its last write may still be on its way, and that counts for it.
+        assert!(stays(true, Some(StreamStatus::Paused), 0));
+        assert!(stays(true, Some(StreamStatus::Cancelled), 0));
+        // What it brought may count only once what comes before it in the file is there.
+        assert!(stays(false, None, 5));
+        assert!(!stays(false, Some(StreamStatus::Cancelled), 0));
+        assert!(!stays(false, None, 0));
     }
 }

@@ -85,6 +85,8 @@ pub(crate) struct State {
     pub is_configured: bool,
     /// The app is quitting: nothing starts any more.
     pub is_suspending: bool,
+    /// The last place in line that was given away, which may not be taken yet.
+    pub last_place: UnixMillis,
     /// Something here panicked. What is known may be wrong, so nothing is saved any more.
     pub is_broken: bool,
     /// `None` while it is being saved. What comes in meanwhile waits in [`Core::limits`].
@@ -123,6 +125,7 @@ impl State {
             settings: Settings::default(),
             is_configured: false,
             is_suspending: false,
+            last_place: UnixMillis::MIN,
             is_broken: false,
             usage: None,
             usage_is_unsaved: false,

@@ -147,6 +147,7 @@ fn folder_of_four(n: u8) -> (UploadRecord, UploadPlan) {
         total: 4,
         done: 1,
         done_bytes: 10 * MIB,
+        is_ours: true,
         ..FolderProgress::default()
     };
     let mut record = record(n, vec![file(2, 3)], Some(progress));

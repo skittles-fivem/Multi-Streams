@@ -65,6 +65,12 @@ impl Meters {
         network.total += arrived.bytes;
     }
 
+    /// Those that anything came over.
+    pub fn networks_used(&self) -> impl Iterator<Item = NetworkId> + '_ {
+        let used = self.networks.iter().filter(|(_, meter)| meter.total > 0);
+        used.map(|(id, _)| id.clone())
+    }
+
     /// Brings the speeds and the time left up to date.
     pub fn read(&mut self, download: &mut Download, now: Instant) {
         let streams = match &mut download.transfer {

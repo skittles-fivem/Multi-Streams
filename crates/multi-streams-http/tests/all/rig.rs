@@ -13,7 +13,7 @@ use multi_streams_http::{
     SameFileRequest,
 };
 use multi_streams_net::fakes::{FakeConnector, FakeLimits, network};
-use multi_streams_net::{Conn, ConnectRequest, Connector, NetError};
+use multi_streams_net::{Conn, ConnectRequest, Connector, Limits, NetError};
 use multi_streams_testkit::folder::TestFolder;
 use multi_streams_transfer::timings::TransferTimings;
 use multi_streams_types::engine::LinkRequest;
@@ -127,6 +127,8 @@ pub struct Setup {
     pub timings: TransferTimings,
     pub tick: Duration,
     pub browser: Option<BrowserContext>,
+    /// In place of the pretended ones, which are then never asked.
+    pub limits: Option<Arc<dyn Limits>>,
 }
 
 impl Default for Setup {
@@ -141,6 +143,7 @@ impl Default for Setup {
             timings: quick(),
             tick: ms(100),
             browser: None,
+            limits: None,
         }
     }
 }
@@ -200,7 +203,7 @@ impl Rig {
         let limits = Arc::new(FakeLimits::default());
         let http = HttpEngine::new(HttpServices {
             connector,
-            limits: limits.clone(),
+            limits: setup.limits.unwrap_or_else(|| limits.clone()),
             workers: runtime().handle().clone(),
             timings: HttpTimings {
                 probe: ms(2_000),

@@ -3,6 +3,7 @@
 mod files;
 mod folders;
 mod login;
+mod looks;
 mod odd;
 mod quirks;
 mod whole;

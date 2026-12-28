@@ -350,6 +350,7 @@ pub(crate) fn write(upload: &UploadDetails) -> Result<Object, Error> {
             "failed": folder.failed,
             "doneBytes": folder.done_bytes,
             "unsettled": folder.unsettled,
+            "isOurs": folder.is_ours,
         });
         put(out, "progress", Some(progress));
     }
@@ -392,6 +393,8 @@ pub(crate) fn read(upload: &Object) -> Option<UploadDetails> {
             failed: folder.small_count("failed")?,
             done_bytes: folder.count("doneBytes")?,
             unsettled: folder.small_count("unsettled")?,
+            // Older records don't say.
+            is_ours: folder.flag("isOurs").unwrap_or(false),
         })
     })?;
     let files = upload.list("files")?.iter().map(read_file);

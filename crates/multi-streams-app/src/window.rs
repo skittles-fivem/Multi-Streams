@@ -15,8 +15,8 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle, FontWeight,
-    KeyDownEvent, MouseMoveEvent, PlatformInput, Role, Subscription, Task, UniformListScrollHandle,
-    Window, canvas, div, px,
+    KeyDownEvent, MouseMoveEvent, Pixels, PlatformInput, Role, Size, Subscription, Task,
+    UniformListScrollHandle, Window, canvas, div, px, size,
 };
 use multi_streams_types::engine::LinkId;
 use multi_streams_types::format::{format_bytes, format_speed, format_speed_limit};
@@ -41,8 +41,25 @@ use crate::ui::{
 /// The window's title until there is a download to name in it.
 pub const TITLE: &str = "Multi Streams";
 
-/// The smallest window everything still fits in.
-pub const SMALLEST: (f32, f32) = (720., 620.);
+/// The smallest window everything fits in without scrolling.
+const SMALLEST: (f32, f32) = (720., 620.);
+
+/// The window's frame and title bar, which are around what is measured here.
+const FRAME: (f32, f32) = (16., 40.);
+
+/// `wanted`, or as much of it as fits on a screen with this much `room` beside the taskbar. With large
+/// scaling that can be less than [`SMALLEST`], and what is off the screen can't be reached.
+pub(crate) fn fitting(wanted: Size<Pixels>, room: Option<Size<Pixels>>) -> Size<Pixels> {
+    let Some(room) = room else { return wanted };
+    size(
+        wanted.width.min(room.width - px(FRAME.0)).max(px(320.)),
+        wanted.height.min(room.height - px(FRAME.1)).max(px(320.)),
+    )
+}
+
+pub(crate) fn smallest(room: Option<Size<Pixels>>) -> Size<Pixels> {
+    fitting(size(px(SMALLEST.0), px(SMALLEST.1)), room)
+}
 
 /// Shown when connections can't be tied to a network, which is what the app is for.
 const CANNOT_PIN: &str = "Only your default network can be used. Multi Streams couldn’t bind connections to \
@@ -185,6 +202,20 @@ impl Shell {
         {
             self.open_new_download(None, None, window, cx);
         }
+    }
+
+    /// Whether a link waits that [`Self::follow`] would open now. It could not while a dialog was
+    /// open, and not every dialog says when it closes.
+    fn has_link_to_open(&self, window: &mut Window, cx: &mut App) -> bool {
+        let desk = self.desk.read(cx);
+        desk.is_ready()
+            && !desk.has_stopped()
+            && !self.is_welcoming
+            && (desk.settings().welcome_done || self.was_welcomed)
+            && self.new_download.is_none()
+            && self.new_upload.is_none()
+            && !self.waiting_links(cx).is_empty()
+            && !window.has_active_dialog(cx)
     }
 
     fn answer(&mut self, ask: &Ask, window: &mut Window, cx: &mut Context<Self>) {
@@ -1319,6 +1350,9 @@ fn wakes_for_files() -> impl IntoElement {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = look(cx);
+        if self.has_link_to_open(window, cx) {
+            cx.defer_in(window, |shell, window, cx| shell.follow(window, cx));
+        }
         let wide = is_wide(window);
         let title = self.window_title(wide, cx);
         if self.title != title {
@@ -1366,5 +1400,26 @@ impl Render for Shell {
                     .size_0()
                     .overflow_hidden(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_never_has_to_be_larger_than_its_screen() {
+        let screen = |width: f32, height: f32| Some(size(px(width), px(height)));
+        let usual = size(px(SMALLEST.0), px(SMALLEST.1));
+        assert_eq!(smallest(screen(1920., 1032.)), usual);
+        assert_eq!(smallest(None), usual);
+        // 1920x1080 at 200%, less the taskbar.
+        let small = smallest(screen(960., 492.));
+        assert_eq!(small, size(px(720.), px(452.)));
+        // What it opens with fits as well, and isn't below the smallest.
+        let first = fitting(size(px(1280.), px(840.)), screen(960., 492.));
+        assert_eq!(first, size(px(944.), px(452.)));
+        // Nonsense from a screen leaves something to use.
+        assert_eq!(smallest(screen(0., 0.)), size(px(320.), px(320.)));
     }
 }
