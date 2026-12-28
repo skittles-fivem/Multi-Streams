@@ -464,23 +464,43 @@ async fn a_network_is_looked_up_anew_each_time_and_one_that_is_gone_fails() {
     assert_eq!(server.connections(), 2, "it went another way");
 }
 
-/// The address it connects from isn't this adapter's, and leads out: only the tie stops it. If
-/// that broke, 192.0.2.1 is still nobody's.
+/// What keeps a connection on its network, each part by itself. 192.0.2.1 is nobody's, should one
+/// ever get out.
+///
+/// With an address given, Windows goes by the adapter that has it, whatever the socket is tied to.
+/// Without one it goes by the tie. A connection gets both, of one and the same adapter.
 #[tokio::test]
-async fn a_socket_tied_to_an_adapter_without_a_way_out_stays_in() {
-    let rig = rig();
-    let mut local = loopback("127.0.0.1");
-    let own = adapters::networks().unwrap();
-    let mut addresses = own.iter().flat_map(|network| &network.addresses);
-    if let Some(address) = addresses.find(|address| address.ip.is_ipv4()) {
-        local.addresses = vec![address.ip];
+async fn neither_the_tie_nor_the_address_lets_a_connection_out_another_way() {
+    let nowhere: SocketAddr = "192.0.2.1:80".parse().unwrap();
+    let index = raw_loopback().index_v4;
+    let localhost = IpAddr::from([127, 0, 0, 1]);
+    for (pin, source) in [
+        (Some(index), None),
+        (None, Some(localhost)),
+        (Some(index), Some(localhost)),
+    ] {
+        let route = Route {
+            pin,
+            source,
+            remote: nowhere,
+        };
+        let connecting = tied_socket(route, None).unwrap().connect(nowhere);
+        // Windows' answer that there is no way, not silence: nothing was sent.
+        let answer = tokio::time::timeout(SOON, connecting).await;
+        let error = answer.unwrap_or_else(|_| panic!("{route:?} went out"));
+        let code = error.unwrap_err().raw_os_error();
+        // WSAEADDRNOTAVAIL, WSAENETUNREACH, WSAEHOSTUNREACH
+        assert!(
+            matches!(code, Some(10049 | 10051 | 10065)),
+            "{route:?}: {code:?}"
+        );
     }
-    rig.network("Nowhere", local);
-    let begin = Instant::now();
-    let error = error(rig.to("Nowhere", "192.0.2.1:80".parse().unwrap()).await);
-    // "A socket operation was attempted to an unreachable network": Windows' answer, not silence.
-    assert!(error.to_string().contains("os error 10051"), "{error}");
-    assert!(begin.elapsed() < millis(1000));
+    // And that a network's connections do get both.
+    let route = routes::from(&loopback("127.0.0.1"), &[nowhere], true);
+    assert_eq!(
+        (route[0].pin, route[0].source),
+        (Some(index), Some(localhost))
+    );
 }
 
 /// Every network this PC has can hold a socket, and reaches a server and a proxy on this PC.

@@ -65,6 +65,36 @@ fn a_partial_file_deleted_while_it_is_paused_is_told_of() {
 }
 
 #[test]
+fn a_partial_file_that_comes_back_while_the_pause_is_still_being_saved_is_no_other_copys() {
+    let rig = Rig::new();
+    let mut app = rig.start();
+    rig.http.hold(Some(2));
+    let id = app.start(rig.request(1));
+    app.until_blocks(id, 2);
+    app.settle();
+    // The save after the pause has the partial file until it gets at the record.
+    let lock = lock(&rig.manifest(id));
+    app.done(Command::Pause(id));
+    app.until_paused(id);
+    app.settle();
+    let partial = rig.out().join("file-1.bin.multi");
+    let away = rig.out().join("away");
+    fs::rename(&partial, &away).unwrap();
+    let unlocking = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1000));
+        drop(lock);
+    });
+    app.done(Command::Resume(id));
+    app.until_status(id, |s| matches!(s, DownloadStatus::Failed { .. }));
+    fs::rename(&away, &partial).unwrap();
+    rig.http.hold(None);
+    app.done(Command::Resume(id));
+    app.until_finished(id);
+    assert_whole(&rig.out().join("file-1.bin"), SIZE);
+    unlocking.join().unwrap();
+}
+
+#[test]
 fn a_locked_record_is_told_of_once_and_loses_nothing() {
     let rig = Rig::new();
     let mut app = rig.start();

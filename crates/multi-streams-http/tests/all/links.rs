@@ -154,8 +154,11 @@ fn a_link_to_the_same_file_is_told_from_one_to_another() {
     assert_eq!(rig.same_file(&origin.url("/file.bin")), SameFile::Same);
     assert_eq!(origin.log().len(), 0);
     rig.start();
+    // Enough blocks that the start of the first is among what is compared.
     rig.until("some of it", |rig| {
-        rig.download.info.bytes_downloaded > 300_000
+        let blocks = &rig.state().blocks;
+        let begun = blocks.iter().filter(|block| block.downloaded() > 0);
+        blocks[0].downloaded() > 50_000 && begun.count() >= 8
     });
     rig.pause();
 

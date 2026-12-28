@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use multi_streams_fsio::PartialFile;
 use multi_streams_http::HttpJob;
@@ -338,9 +339,11 @@ impl Core {
                 return Ok(file);
             }
             // It has to be closed before it is opened again.
-            let useless = self.with(id, |rt| rt.file.take());
+            let useless = self.with(id, |rt| rt.file.take()).flatten();
             let closing = self.disk(move || {
-                drop(useless);
+                if let Some(file) = useless {
+                    close(file);
+                }
                 Ok(())
             });
             closing.await?;
@@ -658,6 +661,16 @@ impl Core {
         };
         let look = self.disk(move || Ok(is_drive_there(&path)));
         look.await.unwrap_or(false)
+    }
+}
+
+/// Closes a file, after waiting a few seconds for a save that still has it: until then the file is
+/// taken, and opening it again would fail as if another copy of the app had it. Blocks.
+fn close(file: Arc<PartialFile>) {
+    let end = Instant::now() + Duration::from_secs(5);
+    // As the last one to have it, dropping it here is what closes it.
+    while Arc::strong_count(&file) > 1 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
