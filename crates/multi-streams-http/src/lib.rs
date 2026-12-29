@@ -20,3 +20,4 @@ pub use engine::{
     Http, HttpEngine, HttpJob, HttpServices, HttpTimings, HttpTransfer, NewLink, SameFile,
     SameFileRequest,
 };
+pub use headers::is_signed_in;

@@ -1,5 +1,6 @@
 //! Sending requests, over connections that are kept from one to the next.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::{Body, Incoming};
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper_util::rt::TokioIo;
-use multi_streams_net::{ConnectRequest, Connector, NetError, TlsRequest, Via};
+use multi_streams_net::{ConnInfo, ConnectRequest, Connector, NetError, TlsRequest, Via};
 use multi_streams_types::error::{Error, ErrorKind};
 use multi_streams_types::ids::NetworkId;
 use tokio::task::AbortHandle;
@@ -45,6 +46,8 @@ pub struct Origin {
 /// An open connection. Dropping it closes it.
 struct Line {
     sender: SendRequest<Empty<Bytes>>,
+    /// To this computer or its own network.
+    is_at_home: bool,
     driver: AbortHandle,
 }
 
@@ -52,6 +55,65 @@ impl Drop for Line {
     fn drop(&mut self) {
         self.driver.abort();
     }
+}
+
+/// Where one request for a link may lead over its redirects.
+///
+/// Downloads from the browser start by themselves, and any page can start one. A server that tells
+/// the app from the browser could then have it ask the router, or a program on this computer,
+/// for something the browser never saw. So a link of theirs that began on the internet stays there.
+#[derive(Debug, Clone, Copy)]
+pub struct Reach {
+    is_from_browser: bool,
+    was_outside: bool,
+}
+
+impl Reach {
+    pub fn new(is_from_browser: bool) -> Self {
+        Self {
+            is_from_browser,
+            was_outside: false,
+        }
+    }
+
+    /// After an answer.
+    pub fn went_to(&mut self, answer: &Answer) {
+        self.was_outside |= !answer.line.is_at_home;
+    }
+
+    fn allows(self, is_at_home: bool) -> Result<(), SendError> {
+        if self.is_from_browser && self.was_outside && is_at_home {
+            return Err(SendError::Link(Error::other(
+                "The server sent the download on to an address in your own network",
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Whether an address is this computer's or its network's, and nobody else's.
+fn is_home(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_unspecified()
+        }
+    }
+}
+
+/// Whether that is where a connection leads. Behind a proxy only the name can tell.
+fn leads_home(host: &str, info: &ConnInfo) -> bool {
+    if let Ok(address) = host.parse() {
+        return is_home(address);
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let is_local = host == "localhost" || host.ends_with(".localhost");
+    is_local || (!info.through_proxy && is_home(info.remote.ip()))
 }
 
 /// Why there was no answer.
@@ -152,6 +214,7 @@ impl Client {
         &mut self,
         url: &Url,
         headers: HeaderMap,
+        reach: Reach,
         deadline: Instant,
     ) -> Result<Answer, SendError> {
         let origin = Origin {
@@ -170,6 +233,7 @@ impl Client {
 
         if let Some(at) = self.lines.iter().position(|(to, _)| *to == origin) {
             let (_, line) = self.lines.swap_remove(at);
+            reach.allows(line.is_at_home)?;
             match ask(line, request.clone(), deadline).await {
                 Ok((answer, line)) => return Ok(Answer::new(answer, origin, line)),
                 Err(SendError::TimedOut) => return Err(SendError::TimedOut),
@@ -177,6 +241,7 @@ impl Client {
             }
         }
         let line = self.open(&origin, deadline).await?;
+        reach.allows(line.is_at_home)?;
         let (answer, line) = ask(line, request, deadline).await?;
         Ok(Answer::new(answer, origin, line))
     }
@@ -200,6 +265,7 @@ impl Client {
                 NetError::NoRoute { .. } => SendError::NoRoute(error.into()),
                 error => SendError::Connection(error.into()),
             })?;
+        let is_at_home = leads_home(host, &conn.info);
         let (sender, connection) = http1::Builder::new()
             // Some servers know no other way to write them.
             .title_case_headers(true)
@@ -213,6 +279,7 @@ impl Client {
         });
         Ok(Line {
             sender,
+            is_at_home,
             driver: driver.abort_handle(),
         })
     }
@@ -286,4 +353,45 @@ pub async fn read_all(mut body: Incoming, most: usize, came: &mut u64) -> Option
         }
     }
     Some(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_at_home_is_known_by_its_address_or_name() {
+        let to = |host: &str, remote: &str, through_proxy| {
+            let info = ConnInfo {
+                network: None,
+                local: "10.0.0.1:1".parse().unwrap(),
+                remote: format!("{remote}:80").parse().unwrap(),
+                through_proxy,
+                pinned: None,
+            };
+            leads_home(host, &info)
+        };
+        for address in [
+            "127.0.0.1",
+            "127.9.9.9",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "[::1]",
+            "[fd00::1]",
+            "[fe80::1]",
+            "[::ffff:192.168.1.1]",
+        ] {
+            assert!(to("files.test", address, false), "{address}");
+            // The proxy's address says nothing about where it leads.
+            assert!(!to("files.test", address, true), "{address}");
+            assert!(to(address.trim_matches(['[', ']']), "10.0.0.9", true));
+        }
+        for address in ["8.8.8.8", "172.32.0.1", "[2001:db8::1]", "[::ffff:8.8.8.8]"] {
+            assert!(!to("files.test", address, false), "{address}");
+        }
+        assert!(to("Localhost", "8.8.8.8", true) && to("a.localhost.", "8.8.8.8", true));
+    }
 }

@@ -4,11 +4,16 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::AsyncApp;
 use multi_streams_app::desk::{Entry, Registration};
 use multi_streams_app::look::Design;
-use multi_streams_types::engine::{Change, Command, LinkId, PendingLink};
-use multi_streams_types::error::Error;
-use multi_streams_types::state::{StartRequest, StartSource, Streams};
+use multi_streams_testkit::folder::{TestFolder, names_in};
+use multi_streams_types::engine::{BrowserAccess, Change, Command, LinkId, PendingLink};
+use multi_streams_types::error::{Error, ErrorKind};
+use multi_streams_types::fakes::ShellCall;
+use multi_streams_types::state::{
+    FileValidators, Probe, ProbeSource, StartRequest, StartSource, Streams,
+};
 
 use super::check;
+use super::reviewed::picture;
 use crate::support::rig::{Outcome, PROBE_AFTER, Rig};
 use crate::support::scene::{self, id};
 
@@ -270,6 +275,8 @@ fn pending(number: u64, url: &str) -> PendingLink {
         url: url.into(),
         from_browser: Some("Firefox".into()),
         signed_in_to: Some("files.test".into()),
+        probe: None,
+        problem: None,
         failed_match: None,
     }
 }
@@ -398,6 +405,194 @@ pub async fn a_changed_link_lets_go_of_the_one_handed_over(cx: &mut AsyncApp) ->
         link.is_none(),
         "the edited link gets that sign-in: {link:?}"
     );
+    rig.close()
+}
+
+/// One that the browser let go of and that couldn't start by itself.
+fn from_browser(number: u64) -> PendingLink {
+    PendingLink {
+        probe: Some(Probe {
+            requested_url: LINK.into(),
+            final_url: "https://store.test/x?pass=once".into(),
+            supports_ranges: true,
+            total_bytes: Some(3 << 30),
+            suggested_file_name: "report.zip".into(),
+            content_type: None,
+            validators: FileValidators::default(),
+            source: ProbeSource::Http,
+        }),
+        problem: Some(Error::new(ErrorKind::DiskFull, "")),
+        ..pending(number, LINK)
+    }
+}
+
+pub async fn a_link_of_the_browsers_is_not_looked_at_again(cx: &mut AsyncApp) -> Outcome {
+    let mut rig = open(cx).await?;
+    rig.engine.links(vec![from_browser(1), from_browser(2)]);
+    rig.wait(200).await;
+    for words in ["couldn’t start by itself", "enough space", "From Firefox"] {
+        check!(rig.says(words)?, "no {words:?}: {}", rig.told());
+    }
+    check!(
+        !rig.says("once")?,
+        "it shows where the link led: {}",
+        rig.told()
+    );
+    picture(&mut rig, "from-browser").await?;
+    rig.click("next-link").await?;
+    rig.commands();
+    rig.engine
+        .refuse(Some(Error::other("The folder can’t be written to.")));
+    rig.click("download").await?;
+    check!(rig.says("can’t be written to")?, "{}", rig.told());
+    let (request, link) = start(&rig)?;
+    check!(link == Some(LinkId(1)), "{link:?}");
+    check!(
+        request.url == "https://store.test/x?pass=once"
+            && request.suggested_file_name == "report.zip",
+        "not what was found: {request:?}"
+    );
+    let StartSource::Http(http) = &request.source else {
+        return Err("not a web download".into());
+    };
+    check!(
+        http.requested_url.as_deref() == Some(LINK) && http.browser.is_none(),
+        "{http:?}"
+    );
+    rig.engine.refuse(None);
+    rig.click("download").await?;
+    let sent = rig.commands();
+    check!(probes(&sent).is_empty(), "looked at again: {sent:?}");
+    // The other one takes its place, and has not been looked at either.
+    rig.engine.links(vec![from_browser(2)]);
+    rig.wait(500).await;
+    check!(rig.says("From Firefox")?, "{}", rig.told());
+    let sent = rig.commands();
+    check!(probes(&sent).is_empty(), "looked at again: {sent:?}");
+    rig.close()
+}
+
+pub async fn an_edited_link_of_the_browsers_is_looked_at_anew(cx: &mut AsyncApp) -> Outcome {
+    let mut rig = open(cx).await?;
+    rig.engine.links(vec![from_browser(1)]);
+    rig.wait(200).await;
+    rig.click("link-field").await?;
+    rig.key("end").await?;
+    rig.type_text("x").await?;
+    looked(&rig).await;
+    let sent = rig.commands();
+    let edited = format!("{LINK}x");
+    check!(probes(&sent) == [edited.as_str()], "{sent:?}");
+    let dropped = sent
+        .iter()
+        .any(|one| matches!(one, Command::DismissLink(LinkId(1))));
+    check!(dropped, "{sent:?}");
+    check!(!rig.says("couldn’t start by itself")?, "{}", rig.told());
+    rig.click("download").await?;
+    let (request, link) = start(&rig)?;
+    check!(
+        request.url == edited && link.is_none(),
+        "{link:?}, {request:?}"
+    );
+    rig.close()
+}
+
+pub async fn the_browser_is_set_up_from_the_settings(cx: &mut AsyncApp) -> Outcome {
+    let data = TestFolder::new();
+    let folder = data.join("Chrome extension");
+    let mut rig = open(cx).await?;
+    let to = folder.clone();
+    rig.desk
+        .update(&mut rig.cx, |desk, _| desk.parts.extension_folder = to);
+    rig.key("ctrl-,").await?;
+    rig.click("page-Browser").await?;
+    for words in [
+        "hasn’t connected yet",
+        "chrome://extensions",
+        "Developer mode",
+        "Load unpacked",
+    ] {
+        check!(rig.says(words)?, "no {words:?}: {}", rig.told());
+    }
+    check!(!folder.exists(), "it is written before anyone asks");
+    rig.desktop.take_calls();
+    rig.click("get-extension").await?;
+    rig.wait(400).await;
+    check!(
+        rig.says("open in Explorer")?,
+        "it isn't told: {}",
+        rig.told()
+    );
+    let names = names_in(&folder);
+    check!(
+        names.iter().any(|name| name == "manifest.json"),
+        "{names:?}"
+    );
+    let calls = rig.desktop.take_calls();
+    let shown = calls
+        .iter()
+        .any(|call| matches!(call, ShellCall::Reveal(path) if *path == folder));
+    check!(shown, "the folder isn't shown: {calls:?}");
+    picture(&mut rig, "settings-browser").await?;
+    // It is on until it is switched off, and that is kept only on Save.
+    let name = "Start downloads from the browser right away";
+    let switch = rig.node("Switch", name)?.ok_or("no switch")?;
+    check!(switch.toggled.as_deref() == Some("True"), "{switch:?}");
+    rig.commands();
+    rig.click("start-from-browser").await?;
+    check!(rig.commands().is_empty(), "it is saved before Save");
+    rig.click("save").await?;
+    let sent = rig.commands();
+    let right = matches!(&sent[..], [Command::UpdateSettings(patch)]
+        if patch.start_from_browser == Some(false) && patch.browser_extension_used.is_none());
+    check!(right, "{sent:?}");
+    rig.close()?;
+
+    // A folder that can't be written to.
+    std::fs::remove_dir_all(&folder)?;
+    std::fs::write(&folder, "in the way")?;
+    let mut rig = open(cx).await?;
+    rig.desk
+        .update(&mut rig.cx, |desk, _| desk.parts.extension_folder = folder);
+    rig.key("ctrl-,").await?;
+    rig.click("page-Browser").await?;
+    rig.click("get-extension").await?;
+    rig.wait(400).await;
+    check!(
+        !rig.says("open in Explorer")?,
+        "it says that it worked: {}",
+        rig.told()
+    );
+    rig.close()
+}
+
+pub async fn the_settings_say_whether_the_browser_reaches_it(cx: &mut AsyncApp) -> Outcome {
+    let mut state = scene::snapshot();
+    state.browser = BrowserAccess::Open { port: 19388 };
+    state.settings.settings.browser_extension_used = true;
+    let mut rig = Rig::open(state, (1280, 840), cx).await?;
+    rig.key("ctrl-,").await?;
+    rig.click("page-Browser").await?;
+    check!(rig.says("has connected")?, "{}", rig.told());
+    rig.engine
+        .fake
+        .change(Change::Browser(BrowserAccess::PortsTaken));
+    rig.wait(100).await;
+    check!(rig.says("other programs use ports")?, "{}", rig.told());
+    rig.close()
+}
+
+pub async fn saving_says_that_lost_settings_are_right_again(cx: &mut AsyncApp) -> Outcome {
+    let mut state = scene::snapshot();
+    state.settings.settings.were_lost = true;
+    let mut rig = Rig::open(state, (1280, 840), cx).await?;
+    rig.key("ctrl-,").await?;
+    rig.commands();
+    rig.click("save").await?;
+    let sent = rig.commands();
+    let right = matches!(&sent[..], [Command::UpdateSettings(patch)]
+        if patch.were_lost == Some(false));
+    check!(right, "{sent:?}");
     rig.close()
 }
 

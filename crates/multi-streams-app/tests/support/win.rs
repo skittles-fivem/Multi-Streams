@@ -213,6 +213,33 @@ pub fn end_session(process: u32) -> bool {
     }
 }
 
+/// Whether a program has any window on the desktop, which the test started.
+pub fn shows_a_window(process: u32) -> bool {
+    struct Search {
+        process: u32,
+        is_found: bool,
+    }
+    extern "system" fn look(window: Handle, data: isize) -> i32 {
+        // SAFETY: `data` is the `Search` below, alive for the whole enumeration.
+        let search = unsafe { &mut *(data as *mut Search) };
+        let mut owner = 0;
+        // SAFETY: the pointer is of the local above.
+        unsafe { GetWindowThreadProcessId(window, &mut owner) };
+        if owner == search.process && Hwnd(window as isize).is_visible() {
+            search.is_found = true;
+            return 0;
+        }
+        1
+    }
+    let mut search = Search {
+        process,
+        is_found: false,
+    };
+    // SAFETY: `look` only uses the pointer during this call.
+    unsafe { EnumWindows(look, &raw mut search as isize) };
+    search.is_found
+}
+
 impl Hwnd {
     fn raw(self) -> Handle {
         self.0 as Handle

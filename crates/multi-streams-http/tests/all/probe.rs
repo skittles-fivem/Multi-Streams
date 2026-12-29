@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use multi_streams_http::Http;
-use multi_streams_net::fakes::FakeConnector;
+use multi_streams_http::{Http, HttpEngine, HttpServices, HttpTimings};
+use multi_streams_net::fakes::{FakeConnector, FakeLimits};
 use multi_streams_types::engine::LinkRequest;
 use multi_streams_types::error::{Error, ErrorKind};
 use multi_streams_types::state::{BrowserContext, BrowserCookie, Probe, Secret};
@@ -241,4 +241,65 @@ fn a_check_that_is_dropped_lets_go_of_its_connection() {
         assert!(began.elapsed() < ms(1_500), "it is still open");
         std::thread::sleep(ms(5));
     }
+}
+
+/// As if it were out on the internet.
+fn seems_outside(connector: &FakeConnector, host: &str) {
+    connector.seem(host, "203.0.113.9:80".parse().unwrap());
+}
+
+#[test]
+fn a_browsers_link_on_the_internet_doesnt_lead_into_the_own_network() {
+    let router = Origin::new(5_000);
+    let site = Origin::new(5_000);
+    let port = site.address().port();
+    let look = |first: &str, to: String, browser: bool| {
+        site.rule(move |request| match request.path.as_str() {
+            "/x" => Fault::Redirect(to.clone()),
+            _ => Fault::Ok,
+        });
+        let connector = FakeConnector::default();
+        seems_outside(&connector, "site.test");
+        seems_outside(&connector, "cdn.test");
+        let http = engine(Arc::new(connector), quick());
+        let url = format!("http://{first}:{port}/x");
+        let browser = browser.then(BrowserContext::default);
+        runtime().block_on(http.probe(LinkRequest { url, browser }))
+    };
+    let home = router.address().port();
+    for host in ["127.0.0.1", "localhost", "router.test"] {
+        let to = format!("http://{host}:{home}/apply?dns=evil");
+        let error = look("site.test", to, true).unwrap_err();
+        assert!(error.user_text().contains("own network"), "{error:?}");
+    }
+    assert!(router.log().is_empty(), "it was asked all the same");
+    // Over another host out there it still works, and so does what began at home or was typed.
+    let there = || format!("http://cdn.test:{port}/y");
+    assert!(look("site.test", there(), true).is_ok());
+    let to = || format!("http://127.0.0.1:{home}/y");
+    assert!(look("nas.test", to(), true).is_ok());
+    assert!(look("site.test", to(), false).is_ok());
+}
+
+#[test]
+fn the_check_of_a_browsers_link_is_over_before_the_browser_goes_on() {
+    let origin = Origin::new(5_000);
+    origin.rule(|request| match request.n {
+        1 => Fault::Ok,
+        _ => Fault::StallHeaders,
+    });
+    let http = HttpEngine::new(HttpServices {
+        connector: Arc::new(FakeConnector::default()),
+        limits: Arc::new(FakeLimits::default()),
+        workers: runtime().handle().clone(),
+        timings: HttpTimings::default(),
+    });
+    let link = LinkRequest {
+        url: origin.url("/x"),
+        browser: Some(BrowserContext::default()),
+    };
+    let began = Instant::now();
+    let found = runtime().block_on(http.probe(link)).unwrap();
+    assert!(found.validators.etag.is_some());
+    assert!(began.elapsed() < ms(6_000), "{:?}", began.elapsed());
 }

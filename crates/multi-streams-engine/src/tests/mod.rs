@@ -1,5 +1,6 @@
 //! The manager, with a pretend HTTP engine, networks, desktop and clock, but a real disk.
 
+mod bridge;
 mod chaos;
 mod clock;
 mod crash;
@@ -19,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use multi_streams_bridge::BridgeTimings;
 use multi_streams_ftp::fakes::FakeFtp;
 use multi_streams_http::HttpTimings;
 use multi_streams_http::fakes::{FakeHttp, content};
@@ -84,6 +86,8 @@ pub struct Rig {
     pub proxies: Arc<ProxyTable>,
     pub limits: Arc<Mutex<Option<Arc<dyn Limits>>>>,
     pub timings: EngineTimings,
+    /// None, but for the tests of the browser's.
+    pub browser_ports: Vec<u16>,
 }
 
 pub fn quick() -> EngineTimings {
@@ -98,6 +102,7 @@ pub fn quick() -> EngineTimings {
             retry: [20, 40, 60, 80, 100].map(Duration::from_millis),
             ..UploadTimings::default()
         },
+        browser: BridgeTimings::default(),
     }
 }
 
@@ -128,6 +133,7 @@ impl Rig {
             proxies: Arc::default(),
             limits: Arc::default(),
             timings: quick(),
+            browser_ports: Vec::new(),
         }
     }
 
@@ -163,6 +169,7 @@ impl Rig {
                 Arc::new(http.clone())
             }),
             ftp: Arc::new(move |_| Arc::new(ftp.clone())),
+            browser_ports: self.browser_ports.clone(),
             timings: self.timings,
         }
     }

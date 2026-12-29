@@ -17,13 +17,14 @@ use std::sync::atomic::AtomicU64;
 use std::task::Poll;
 use std::time::Instant;
 
+use multi_streams_bridge::Bridge;
 use multi_streams_fsio::PartialFile;
 use multi_streams_ftp::Ftp;
 use multi_streams_http::{Http, HttpTransfer};
 use multi_streams_net::{ByteLimits, Limits, Monitor};
-use multi_streams_store::{Publication, Store, Usage};
+use multi_streams_store::{Publication, Store, Usage, WaitingDownload};
 use multi_streams_transfer::upload::UploadTransfer;
-use multi_streams_types::engine::{Change, LinkId, NetworkList, Notice, NoticeId, PendingLink};
+use multi_streams_types::engine::{BrowserAccess, Change, LinkId, NetworkList, Notice, NoticeId};
 use multi_streams_types::error::{Error, ErrorKind};
 use multi_streams_types::identity::FileIdentity;
 use multi_streams_types::ids::{DownloadId, NetworkId};
@@ -43,6 +44,7 @@ use tokio::task::AbortHandle;
 
 use crate::EngineParts;
 use crate::hub::Hub;
+use crate::links::WaitingLink;
 use crate::log::Log;
 use crate::speeds::{Meters, Peak, end_upload_streams};
 use crate::uploads::UploadPart;
@@ -70,6 +72,8 @@ pub(crate) struct Core {
     /// And whatever takes an entry out of the history: one that is being looked at again must not be
     /// removed meanwhile, and the other way round.
     pub history_turn: Turn<()>,
+    /// And the saves of the links that wait.
+    pub links_turn: Turn<()>,
     pub schedule_changed: Notify,
     /// Turns true when the engine is to end.
     pub quitting: watch::Sender<bool>,
@@ -103,12 +107,29 @@ pub(crate) struct State {
     pub addresses: BTreeMap<NetworkId, BTreeSet<IpAddr>>,
     /// With their passwords. The window gets only [`SavedServer::view`].
     pub servers: Vec<SavedServer>,
-    pub links: Vec<PendingLink>,
+    pub links: Vec<WaitingLink>,
+    /// Those the browser has let go of that are being started. On the disk they are among the ones
+    /// that wait, as the app could end before they are downloads.
+    pub starting: Vec<(LinkId, WaitingDownload)>,
+    /// How often what is to be saved of the links has changed, and up to which change it is saved.
+    pub links_changes: u64,
+    pub links_saved: u64,
     pub next_link: u64,
+    /// Listens for the browser's extension.
+    pub bridge: Option<Bridge>,
+    pub browser_access: BrowserAccess,
+    /// That there is an extension is being saved.
+    pub is_noting_extension: bool,
+    /// Links the browser has let go of that aren't a download yet, nor wait for the user.
+    pub links_under_way: usize,
+    /// The browser is told no from here on.
+    pub is_leaving: bool,
     pub notices: Vec<Notice>,
     pub next_notice: u64,
     /// The notice that downloads can't be saved, while they can't.
     pub save_notice: Option<NoticeId>,
+    /// The notice that the settings are lost.
+    pub lost_notice: Option<NoticeId>,
     /// The last notice that the history can't be saved.
     pub history_notice: Option<NoticeId>,
     pub next_run: u64,
@@ -137,10 +158,19 @@ impl State {
             addresses: BTreeMap::new(),
             servers: Vec::new(),
             links: Vec::new(),
+            starting: Vec::new(),
+            links_changes: 0,
+            links_saved: 0,
             next_link: 1,
+            bridge: None,
+            browser_access: BrowserAccess::Closed,
+            is_noting_extension: false,
+            links_under_way: 0,
+            is_leaving: false,
             notices: Vec::new(),
             next_notice: 1,
             save_notice: None,
+            lost_notice: None,
             history_notice: None,
             next_run: 1,
             commands: 0,
@@ -495,6 +525,7 @@ impl Core {
             settings_turn: Turn::default(),
             usage_turn: Turn::default(),
             history_turn: Turn::default(),
+            links_turn: Turn::default(),
             schedule_changed: Notify::new(),
             quitting: watch::Sender::new(false),
             settled: Notify::new(),
@@ -843,7 +874,7 @@ impl Core {
         self.limits.limit_reached(network)
     }
 
-    // --- notices and links ----------------------------------------------------------------------
+    // --- notices --------------------------------------------------------------------------------
 
     pub fn notice(&self, text: impl Into<String>) -> NoticeId {
         let (id, notices) = {
@@ -870,15 +901,6 @@ impl Core {
             state.notices.clone()
         };
         self.hub.change(Change::Notices(notices));
-    }
-
-    pub fn drop_link(&self, id: LinkId) {
-        let links = {
-            let mut state = self.state();
-            state.links.retain(|link| link.id != id);
-            state.links.clone()
-        };
-        self.hub.change(Change::Links(links));
     }
 }
 

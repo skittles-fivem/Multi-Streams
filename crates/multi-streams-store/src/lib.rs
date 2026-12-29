@@ -1,5 +1,5 @@
-//! What the app keeps on disk: settings, saved servers, unfinished downloads and uploads, history
-//! and data use.
+//! What the app keeps on disk: settings, saved servers, unfinished downloads and uploads, history,
+//! data use, and what the browser left waiting.
 //!
 //! The rules every file here follows:
 //!
@@ -38,6 +38,7 @@ mod tests;
 mod upload_record;
 mod uploads;
 mod usage;
+mod waiting;
 mod win;
 
 use std::fmt;
@@ -63,6 +64,7 @@ pub use servers::ServerStore;
 pub use settings::{PasswordChange, SettingsPatch, SettingsStore, for_window};
 pub use uploads::{FoundUpload, UploadRecord, plan_of_one};
 pub use usage::{Usage, UsageStore};
+pub use waiting::{WaitingDownload, WaitingStore};
 
 /// The data folder's name, under the user's application data.
 pub const DEFAULT_FOLDER_NAME: &str = "Multi Streams";
@@ -74,6 +76,7 @@ pub struct Store {
     pub usage: UsageStore,
     pub servers: ServerStore,
     pub downloads: Downloads,
+    pub waiting: WaitingStore,
     /// Held open: see [`Self::new`].
     _lock: Option<File>,
 }
@@ -107,7 +110,8 @@ impl Store {
             history: HistoryStore::new(folder, secrets.clone(), disk.clone()),
             usage: UsageStore::new(folder, disk.clone()),
             servers: ServerStore::new(folder, secrets.clone(), disk.clone()),
-            downloads: Downloads::new(folder, secrets, disk),
+            downloads: Downloads::new(folder, secrets.clone(), disk.clone()),
+            waiting: WaitingStore::new(folder, secrets, disk),
             _lock: None,
         })
     }

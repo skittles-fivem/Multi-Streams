@@ -46,6 +46,11 @@ pub fn request_headers(url: &Url, browser: Option<&BrowserContext>) -> HeaderMap
     headers
 }
 
+/// Whether a request for this link would bring any of the browser's cookies.
+pub fn is_signed_in(link: &str, browser: &BrowserContext) -> bool {
+    Url::parse(link).is_ok_and(|url| !cookies(&url, &browser.cookies).is_empty())
+}
+
 /// The page a link was on, as far as a host may know it. Its own site is told all of it. Others
 /// only learn which site it was, which is what they check, as a page's address can hold what is
 /// nobody else's business. Nobody learns anything without encryption if the page had it. That is
@@ -232,6 +237,15 @@ mod tests {
         assert_eq!(to("/files/x"), "slash=slash!; dir=dir!; root=root!");
         assert_eq!(to("/files"), "dir=dir!; root=root!");
         assert_eq!(to("/filesystem"), "root=root!");
+    }
+
+    #[test]
+    fn only_a_link_that_gets_a_cookie_is_signed_in() {
+        let own = browser(vec![cookie("own", "site.test", "/")]);
+        assert!(is_signed_in("https://site.test/a", &own));
+        assert!(!is_signed_in("https://cdn.test/a", &own));
+        assert!(!is_signed_in("https://site.test/a", &browser(vec![])));
+        assert!(!is_signed_in("nonsense", &own));
     }
 
     #[test]

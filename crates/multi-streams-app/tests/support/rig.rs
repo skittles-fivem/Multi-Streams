@@ -90,6 +90,7 @@ impl Rig {
             downloads_folder: r"C:\Users\Someone\Downloads".into(),
             home: r"C:\Users\Someone".into(),
             registration,
+            extension_folder: r"C:\no such folder".into(),
             contrast,
             version: "0.0.0-test".into(),
             probe_after: PROBE_AFTER,

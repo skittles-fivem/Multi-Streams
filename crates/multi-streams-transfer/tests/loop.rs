@@ -61,6 +61,10 @@ enum Fault {
     LinkRefused,
     /// The server says no, for good.
     No,
+    /// One connection too many, and how long to stay away.
+    Crowded(Option<Duration>),
+    /// It never answers.
+    Silent,
     /// So many bytes a second.
     Slow(u64),
 }
@@ -78,6 +82,20 @@ struct Memory {
     opened: AtomicU64,
     /// Handed on, whether or not anybody wanted it.
     sent: AtomicU64,
+    /// How many it serves at once, if not everybody, and what it tells the others.
+    places: Mutex<Option<(u64, Fault)>>,
+    serving: AtomicU64,
+    /// How many were turned away.
+    turned_away: AtomicU64,
+}
+
+/// A place at the server, for as long as a read lasts.
+struct Place(Arc<Memory>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.serving.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Memory {
@@ -92,6 +110,9 @@ impl Memory {
             whole: AtomicBool::new(false),
             opened: AtomicU64::new(0),
             sent: AtomicU64::new(0),
+            places: Mutex::default(),
+            serving: AtomicU64::new(0),
+            turned_away: AtomicU64::new(0),
         }
     }
 
@@ -149,12 +170,28 @@ impl Session for MemorySession {
             self.spent = true;
             let memory = &self.memory;
             memory.reads.lock().unwrap().push(from);
-            let fault = (memory.fault.lock().unwrap())(from);
+            let serving = memory.serving.fetch_add(1, Ordering::SeqCst);
+            let _place = Place(memory.clone());
+            let places = *memory.places.lock().unwrap();
+            let fault = match places {
+                Some((places, fault)) if serving >= places => {
+                    memory.turned_away.fetch_add(1, Ordering::SeqCst);
+                    Some(fault)
+                }
+                _ => (memory.fault.lock().unwrap())(from),
+            };
             let broken = |kind| Error::new(kind, "It broke");
             match fault {
                 Some(Fault::Panic) => panic!("on purpose"),
                 Some(Fault::No) => {
                     return Err(SessionError::Final(broken(ErrorKind::RemoteDenied)));
+                }
+                Some(Fault::Silent) => std::future::pending().await,
+                Some(Fault::Crowded(retry_after)) => {
+                    return Err(SessionError::Refused {
+                        error: broken(ErrorKind::Other),
+                        retry_after,
+                    });
                 }
                 Some(Fault::LinkRefused) => {
                     return Err(SessionError::LinkRefused {
@@ -285,6 +322,7 @@ struct Setup {
     auto: AutoStreams,
     splittable: bool,
     hedge: Duration,
+    silent: Duration,
 }
 
 impl Default for Setup {
@@ -295,6 +333,7 @@ impl Default for Setup {
             auto: AutoStreams::default(),
             splittable: true,
             hedge: PATIENCE,
+            silent: PATIENCE,
         }
     }
 }
@@ -319,7 +358,7 @@ impl Rig {
             limits: Arc::new(FakeLimits::default()),
             handle: runtime().handle().clone(),
             timings: TransferTimings {
-                silent: PATIENCE,
+                silent: setup.silent,
                 warm_up: PATIENCE,
                 hedge: setup.hedge,
                 retry: ms(10),
@@ -658,6 +697,147 @@ fn a_slow_disk_holds_the_streams_and_not_the_memory() {
         !rig.state().details.disk_limited,
         "shown only while it runs"
     );
+}
+
+/// How many streams have data coming.
+fn busy(rig: &Rig) -> u64 {
+    rig.memory.serving.load(Ordering::SeqCst)
+}
+
+#[test]
+fn streams_a_server_turned_away_come_back_once_it_takes_them() {
+    let memory = Memory {
+        rate: Some(64 * KIB),
+        ..Memory::new(48 * MIB)
+    };
+    *memory.places.lock().unwrap() = Some((6, Fault::Crowded(None)));
+    let setup = Setup {
+        block: 128 * KIB,
+        streams: Streams::fixed(32).unwrap(),
+        ..Setup::default()
+    };
+    let mut rig = Rig::new(memory, setup);
+    rig.start(1);
+    rig.until(|rig| rig.state().streams.len() <= 6);
+    *rig.memory.places.lock().unwrap() = None;
+    let began = Instant::now();
+    // The rig gives up after a while of its own, so it is asked again and again.
+    while busy(&rig) < 32 {
+        assert!(began.elapsed() < Duration::from_secs(40), "{}", busy(&rig));
+        rig.step();
+    }
+    rig.stop(Stop::Paused);
+    rig.wind_down();
+}
+
+#[test]
+fn those_a_server_serves_go_on_while_one_too_many_is_told_to_wait() {
+    let memory = Memory {
+        rate: Some(MIB),
+        ..Memory::new(24 * MIB)
+    };
+    *memory.places.lock().unwrap() = Some((6, Fault::Crowded(Some(Duration::from_secs(60)))));
+    let setup = Setup {
+        block: 128 * KIB,
+        streams: Streams::fixed(8).unwrap(),
+        ..Setup::default()
+    };
+    let mut rig = Rig::new(memory, setup);
+    rig.start(1);
+    // Many blocks each, so they had to be given new ones in that minute.
+    let began = Instant::now();
+    rig.until(|rig| rig.download.info.bytes_downloaded > 12 * MIB);
+    assert!(began.elapsed() < Duration::from_secs(20));
+    assert!(rig.memory.turned_away.load(Ordering::SeqCst) >= 1);
+    rig.stop(Stop::Paused);
+    rig.wind_down();
+}
+
+#[test]
+fn a_served_stream_that_loses_its_place_does_not_stop_the_others() {
+    let memory = Memory {
+        rate: Some(MIB),
+        ..Memory::new(64 * MIB)
+    };
+    let setup = Setup {
+        block: 128 * KIB,
+        streams: Streams::fixed(8).unwrap(),
+        ..Setup::default()
+    };
+    let mut rig = Rig::new(memory, setup);
+    rig.start(1);
+    rig.until(|rig| rig.download.info.bytes_downloaded > 4 * MIB);
+    let wait = Fault::Crowded(Some(Duration::from_secs(60)));
+    *rig.memory.places.lock().unwrap() = Some((6, wait));
+    let began = Instant::now();
+    rig.until(|rig| rig.download.info.bytes_downloaded > 20 * MIB);
+    assert!(began.elapsed() < Duration::from_secs(20));
+    assert!(rig.memory.turned_away.load(Ordering::SeqCst) >= 1);
+    // Nor does a pause in that minute.
+    rig.stop(Stop::Paused);
+    rig.wind_down();
+    // As the engine does before each run.
+    if let state::Transfer::Http(http) = &mut rig.download.transfer {
+        http.streams.clear();
+    }
+    rig.downloader.use_file(rig.disk.clone());
+    let began = Instant::now();
+    rig.start(2);
+    rig.until(|rig| rig.download.info.bytes_downloaded > 36 * MIB);
+    assert!(began.elapsed() < Duration::from_secs(20));
+    rig.stop(Stop::Paused);
+    rig.wind_down();
+}
+
+#[test]
+fn a_server_that_tells_everybody_to_wait_is_left_alone() {
+    let refused = Arc::new(AtomicU64::new(0));
+    let (mut asked, mut until, counted) = (0, None, refused.clone());
+    let memory = Memory {
+        rate: Some(MIB),
+        ..Memory::new(16 * MIB)
+    };
+    // So many requests and no more for a while, whoever asks.
+    let memory = memory.faulty(move |_| {
+        asked += 1;
+        if asked == 40 {
+            until = Some(Instant::now() + Duration::from_secs(3));
+        }
+        let left = until?.checked_duration_since(Instant::now())?;
+        counted.fetch_add(1, Ordering::SeqCst);
+        Some(Fault::Crowded(Some(left)))
+    });
+    let setup = Setup {
+        block: 128 * KIB,
+        streams: Streams::fixed(8).unwrap(),
+        ..Setup::default()
+    };
+    Rig::complete(memory, setup);
+    // At most each stream once, and not each stream for each block.
+    let refused = refused.load(Ordering::SeqCst);
+    assert!((1..=8).contains(&refused), "{refused}");
+}
+
+#[test]
+fn streams_a_server_stops_answering_are_given_up() {
+    let memory = Memory {
+        rate: Some(256 * KIB),
+        ..Memory::new(32 * MIB)
+    };
+    let setup = Setup {
+        block: 128 * KIB,
+        streams: Streams::fixed(8).unwrap(),
+        silent: ms(300),
+        ..Setup::default()
+    };
+    let mut rig = Rig::new(memory, setup);
+    rig.start(1);
+    rig.until(|rig| rig.download.info.bytes_downloaded > 2 * MIB);
+    assert_eq!(rig.state().streams.len(), 8);
+    *rig.memory.places.lock().unwrap() = Some((3, Fault::Silent));
+    rig.until(|rig| rig.state().streams.len() <= 3);
+    rig.stop(Stop::Paused);
+    rig.wind_down();
 }
 
 #[test]

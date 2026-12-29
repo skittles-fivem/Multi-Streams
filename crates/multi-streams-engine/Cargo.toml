@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 getrandom = "=0.2.17"
+multi-streams-bridge = { path = "../multi-streams-bridge" }
 multi-streams-fsio = { path = "../multi-streams-fsio" }
 multi-streams-ftp = { path = "../multi-streams-ftp" }
 multi-streams-http = { path = "../multi-streams-http" }
@@ -25,5 +26,6 @@ multi-streams-http = { path = "../multi-streams-http", features = ["fakes"] }
 multi-streams-net = { path = "../multi-streams-net", features = ["fakes"] }
 multi-streams-testkit = { path = "../multi-streams-testkit" }
 multi-streams-types = { path = "../multi-streams-types", features = ["fakes"] }
+serde_json = "=1.0.157"
 sha2 = "=0.10.9"
 tokio = { version = "=1.55.1", features = ["io-util", "net", "test-util"] }

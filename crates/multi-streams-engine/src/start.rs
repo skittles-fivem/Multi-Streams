@@ -83,7 +83,7 @@ impl Core {
 
     /// A failed download that this link seems to lead to the same file as. Only a suggestion: if
     /// the user takes it, the bytes are compared.
-    fn failed_match(&self, probe: &Probe) -> Option<DownloadId> {
+    pub fn failed_match(&self, probe: &Probe) -> Option<DownloadId> {
         let etag = strong_etag(probe.validators.etag.as_ref())?;
         let total = probe.total_bytes.filter(|total| *total > 0)?;
         if probe.source != ProbeSource::Http {
@@ -110,14 +110,13 @@ impl Core {
         request: StartRequest,
         link: Option<LinkId>,
     ) -> Result<DownloadId, Error> {
-        let id = self.start_download(request).await?;
-        if let Some(link) = link {
-            self.drop_link(link);
+        match link {
+            Some(link) => self.start_from_link(request, link).await,
+            None => self.start_download(request).await,
         }
-        Ok(id)
     }
 
-    async fn start_download(
+    pub async fn start_download(
         self: &Rc<Self>,
         mut request: StartRequest,
     ) -> Result<DownloadId, Error> {

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Multi Streams</title>
+    <link rel="stylesheet" href="ui.css" />
+    <style>
+      body {
+        width: 330px;
+        padding: 12px;
+        display: grid;
+        gap: 10px;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      h1 {
+        flex: 1;
+        font-size: 15px;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <img src="icons/icon-32.png" width="24" height="24" alt="" />
+      <h1>Multi Streams</h1>
+      <span class="soft state" id="state" role="status">Looking…</span>
+    </header>
+    <p class="soft" id="advice" hidden></p>
+    <div class="card">
+      <label class="row">
+        <span class="text">
+          <strong>Send downloads to Multi Streams</strong>
+          <span class="soft">They start there by themselves.</span>
+        </span>
+        <input type="checkbox" role="switch" id="capture" />
+      </label>
+      <label class="row" id="site-row" hidden>
+        <span class="text">
+          <strong>Don’t take downloads from this site</strong>
+          <span class="soft" id="host"></span>
+        </span>
+        <input type="checkbox" role="switch" id="exclude" />
+      </label>
+    </div>
+    <p class="soft" id="refused" hidden></p>
+    <button type="button" id="options">Options</button>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

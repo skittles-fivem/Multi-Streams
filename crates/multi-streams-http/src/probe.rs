@@ -1,6 +1,7 @@
 //! Checking a link: what it leads to, how long that is, and whether the server serves parts of it.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use http::header::{CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue, RANGE};
 use http::{HeaderMap, StatusCode};
@@ -12,7 +13,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::HttpTimings;
-use crate::client::{Client, SendError, parse};
+use crate::client::{Client, Reach, SendError, parse};
 use crate::filename::{file_name_from_response, packed_name};
 use crate::headers::request_headers;
 use crate::range::{content_length, content_range, is_empty_file};
@@ -24,6 +25,9 @@ const MAX_REDIRECTS: usize = 5;
 const FIRST: &str = "bytes=0-1023";
 const FIRST_BYTES: u64 = 1024;
 const SECOND: &str = "bytes=1024-2047";
+/// From when on nothing more is asked about the ETag of a link from the browser, which only waits a
+/// few seconds for the answer. One that lacks this check still works, most often.
+const BROWSER_WAITS: Duration = Duration::from_secs(4);
 
 struct Head {
     status: StatusCode,
@@ -37,13 +41,14 @@ async fn head(
     url: &Url,
     browser: Option<&BrowserContext>,
     range: Option<&'static str>,
+    reach: &mut Reach,
     deadline: Instant,
 ) -> Result<(Head, Option<Result<Url, Error>>), Error> {
     let mut headers = request_headers(url, browser);
     if let Some(range) = range {
         headers.insert(RANGE, HeaderValue::from_static(range));
     }
-    let answer = client.get(url, headers, deadline).await;
+    let answer = client.get(url, headers, *reach, deadline).await;
     let answer = answer.map_err(|error| match error {
         SendError::TimedOut => no_response(),
         SendError::NoRoute(error) | SendError::Connection(error) | SendError::Link(error)
@@ -54,6 +59,7 @@ async fn head(
         }
         _ => no_response(),
     })?;
+    reach.went_to(&answer);
     let location = answer.location(url);
     let head = Head {
         status: answer.status,
@@ -88,15 +94,25 @@ pub async fn probe(
 ) -> Result<Probe, Error> {
     let browser = link.browser.as_ref();
     let mut client = Client::new(connector, None, timings.probe);
+    let began = Instant::now();
     // For all redirects together, so that a chain of slow ones can't stretch it.
-    let deadline = Instant::now() + timings.probe;
+    let deadline = began + timings.probe;
+    let mut reach = Reach::new(browser.is_some());
     let mut url = parse(&link.url)?;
     let mut redirects = 0;
     let first = loop {
-        let mut answer = head(&mut client, &url, browser, Some(FIRST), deadline).await?;
+        let mut answer = head(
+            &mut client,
+            &url,
+            browser,
+            Some(FIRST),
+            &mut reach,
+            deadline,
+        )
+        .await?;
         if refuses_ranges(&answer.0) {
             // They may still serve the whole file.
-            answer = head(&mut client, &url, browser, None, deadline).await?;
+            answer = head(&mut client, &url, browser, None, &mut reach, deadline).await?;
         }
         let (first, location) = answer;
         match location {
@@ -137,8 +153,11 @@ pub async fn probe(
         && total_bytes.is_some_and(|total| total > 2 * FIRST_BYTES)
         && let Some(etag) = &validators.etag
     {
-        let deadline = Instant::now() + timings.probe;
-        if etag_is_per_range(&mut client, &url, browser, etag, deadline).await {
+        let deadline = match browser {
+            Some(_) => began + BROWSER_WAITS,
+            None => Instant::now() + timings.probe,
+        };
+        if etag_is_per_range(&mut client, &url, browser, etag, reach, deadline).await {
             validators.etag = None;
         }
     }
@@ -169,10 +188,11 @@ async fn etag_is_per_range(
     url: &Url,
     browser: Option<&BrowserContext>,
     first: &str,
+    mut reach: Reach,
     deadline: Instant,
 ) -> bool {
     let mut etag_of = async |range| {
-        let (head, _) = head(client, url, browser, Some(range), deadline)
+        let (head, _) = head(client, url, browser, Some(range), &mut reach, deadline)
             .await
             .ok()?;
         let etag = validators(&head.headers).etag;

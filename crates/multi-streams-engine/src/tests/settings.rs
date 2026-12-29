@@ -138,7 +138,15 @@ fn a_broken_settings_file_is_kept_told_of_and_starts_nothing_by_itself() {
     }
     app.done(Command::Resume(id));
     app.until_finished(id);
-    assert!(app.state().notices.is_empty());
+    // It is told again at each launch, until the user has closed it.
+    let [notice] = &app.state().notices[..] else {
+        panic!("{:?}", app.state().notices);
+    };
+    assert!(notice.text.contains("still lacks the settings"));
+    let notice = notice.id;
+    app.done(Command::DismissNotice(notice));
+    app.quit();
+    assert!(rig.start().state().notices.is_empty());
 }
 
 #[test]

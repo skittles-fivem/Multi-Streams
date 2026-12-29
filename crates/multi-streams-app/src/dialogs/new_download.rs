@@ -253,13 +253,18 @@ impl NewDownload {
     // --- the link -------------------------------------------------------------------------------
 
     fn set_link(&mut self, link: String, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = plain_link(&link);
+        self.show_link(&link, window, cx);
+        self.use_link(link, std::time::Duration::ZERO, window, cx);
+    }
+
+    /// In the field, as one that nobody typed.
+    fn show_link(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = plain_link(link);
         self.seen.clone_from(&shown);
         self.link
             .update(cx, |field, cx| field.set_value(shown, window, cx));
         self.handed = None;
         self.instead_of = None;
-        self.use_link(link, std::time::Duration::ZERO, window, cx);
     }
 
     fn take(&mut self, link: PendingLink, window: &mut Window, cx: &mut Context<Self>) {
@@ -272,7 +277,23 @@ impl NewDownload {
             (Some(browser), None) => Some(format!("From {}", plain(browser))),
             _ => None,
         };
-        self.set_link(link.url, window, cx);
+        match link.probe {
+            Some(probe) => {
+                self.show_link(&link.url, window, cx);
+                let probed = Probed {
+                    probe,
+                    failed_match: link.failed_match,
+                };
+                self.use_found(link.url, probed, window, cx);
+                self.error = link.problem.map(|problem| {
+                    format!(
+                        "It couldn’t start by itself. {}",
+                        plain(problem.user_text())
+                    )
+                });
+            }
+            None => self.set_link(link.url, window, cx),
+        }
         self.handed = Some(Handed {
             id: link.id,
             from,
@@ -298,6 +319,30 @@ impl NewDownload {
         self.use_link(typed.trim().to_owned(), after, window, cx);
     }
 
+    /// Lets go of what was known of the link before.
+    fn begin_link(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.url = url;
+        self.error = None;
+        self.look_number += 1;
+        self._look = Task::ready(());
+        self.own_name = false;
+        self.give_name(String::new(), window, cx);
+        cx.notify();
+    }
+
+    /// Uses a link that was looked at when the browser handed it over. A second look could use it up,
+    /// and would be without the sign-in.
+    fn use_found(
+        &mut self,
+        url: String,
+        probed: Probed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_link(url, window, cx);
+        self.looked(self.look_number, Ok(probed), window, cx);
+    }
+
     /// Looks at a link a moment from now, unless another comes first.
     fn use_link(
         &mut self,
@@ -306,15 +351,9 @@ impl NewDownload {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.url = url;
-        self.error = None;
-        self.look_number += 1;
-        self.own_name = false;
-        self.give_name(String::new(), window, cx);
-        cx.notify();
+        self.begin_link(url, window, cx);
         let Some(link) = web_link(&self.url).map(str::to_owned) else {
             self.phase = Phase::Empty;
-            self._look = Task::ready(());
             return;
         };
         self.phase = Phase::Checking;
@@ -426,6 +465,8 @@ impl NewDownload {
                 if let Some(folder) = folders.into_iter().next() {
                     this.folder = folder;
                     this.own_folder = true;
+                    // It was about the folder before, most likely.
+                    this.error = None;
                     this.look_for_room(cx);
                     cx.notify();
                 }

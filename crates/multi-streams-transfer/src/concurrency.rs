@@ -9,10 +9,12 @@
 //! - A server that refuses some of a network's streams (503, 429, 403, or leaves them unanswered)
 //!   while it is sending data down others is saying it wants fewer connections from this address:
 //!   the refused streams close, and the network stays at the ones left. After [`RECOVER_MS`]
-//!   without another refusal it may have one more, and so on back up to the limit, as in Surge: a
-//!   server that was only briefly unwell doesn't cap the rest of a long download, and one that
-//!   meant it costs one refused request a minute. Only the streams refused count against it: one
-//!   that failed some other way, or hasn't been answered yet, isn't a refusal.
+//!   without another refusal it tries half as many again, and once those are served too, twice that
+//!   many more, and so on back up to the limit: a server that was only briefly unwell has all its
+//!   streams back within half a minute. If it refuses the ones that were tried, it is left alone
+//!   for twice as long and then tried with half as many: one that meant it soon costs one refused
+//!   request each [`LONGEST_RECOVER_MS`]. Only the streams refused count against it: one that
+//!   failed some other way, or hasn't been answered yet, isn't a refusal.
 //! - A server that refuses while sending nothing isn't limiting connections: it is busy, or the
 //!   link has expired or been denied. That is waited out or reported elsewhere, and the count
 //!   stays. The network doesn't grow meanwhile.
@@ -45,8 +47,10 @@ use crate::plan::AutoStreams;
 /// day, which the user can change: that would stretch or cut short every wait here.
 pub type Millis = u64;
 
-/// How long a lowered limit holds before it may rise by one.
-pub const RECOVER_MS: Millis = 60_000;
+/// How long a lowered limit holds before it is tried with more, at first.
+pub const RECOVER_MS: Millis = 5_000;
+/// How long it holds at most, for a server that keeps refusing more.
+pub const LONGEST_RECOVER_MS: Millis = 60_000;
 /// How long the disk must stay behind before streams are cut.
 pub const DISK_PATIENCE_MS: Millis = 500;
 /// How long the disk must keep up before the cap it set rises: long against [`DISK_PATIENCE_MS`],
@@ -68,6 +72,8 @@ pub struct NetworkSnapshot {
     pub refused: u32,
     /// Its streams that received data since the last snapshot.
     pub served: u32,
+    /// The server asked not to be sent new requests yet.
+    pub held: bool,
 }
 
 /// What [`DiskWatch`] reads, and since when without a break.
@@ -175,6 +181,12 @@ struct Ceiling {
     limit: u32,
     /// When it last changed, or was last confirmed by a refusal.
     since: Millis,
+    /// How long it holds from then.
+    wait: Millis,
+    /// By how much it rises next.
+    step: u32,
+    /// It was raised, and whether the server goes along isn't known yet.
+    is_trial: bool,
 }
 
 /// Sizes the networks of one download. Each download has its own, kept while it is paused; a new
@@ -241,7 +253,12 @@ impl ConcurrencyController {
                 continue;
             }
             // Not while the server is turning requests away, or the disk isn't keeping up.
-            if network.refused > 0 || disk_holds || streams == 0 || network.answered < streams {
+            if network.refused > 0 || disk_holds || streams == 0 {
+                continue;
+            }
+            // A pick only makes up for what it lost, and one stream that gets no answer must not
+            // keep the others from it. Were most of them without one, more wouldn't help.
+            if network.answered < streams && (self.grows || !mostly_answered(network)) {
                 continue;
             }
             let most = if self.grows { streams } else { u32::MAX };
@@ -270,7 +287,7 @@ impl ConcurrencyController {
 
     /// Moves a server's ceiling (see the rules above).
     fn judge_server(&mut self, network: &NetworkSnapshot, now: Millis) {
-        let ceiling = self.ceilings.get_mut(&network.id);
+        let ceiling = self.ceilings.get(&network.id).copied();
         if network.refused > 0 {
             // Refusing everyone is being busy, not limiting connections.
             if network.served == 0 {
@@ -280,17 +297,57 @@ impl ConcurrencyController {
             let limit = ceiling
                 .map_or(left, |ceiling| ceiling.limit.min(left))
                 .max(1);
-            self.ceilings
-                .insert(network.id.clone(), Ceiling { limit, since: now });
-        } else if let Some(ceiling) = ceiling
-            && now.saturating_sub(ceiling.since) >= RECOVER_MS
-        {
-            ceiling.limit = ceiling.limit.saturating_add(1);
-            ceiling.since = now;
-            if ceiling.limit >= self.max_per_network {
-                self.ceilings.remove(&network.id);
-            }
+            let (wait, step) = match ceiling {
+                Some(ceiling) if ceiling.is_trial => (
+                    ceiling.wait.saturating_mul(2).min(LONGEST_RECOVER_MS),
+                    ceiling.step / 2,
+                ),
+                // More of the same.
+                Some(ceiling) => (ceiling.wait, ceiling.step.min(limit.div_ceil(2))),
+                None => (RECOVER_MS, limit.div_ceil(2)),
+            };
+            self.ceilings.insert(
+                network.id.clone(),
+                Ceiling {
+                    limit,
+                    since: now,
+                    wait,
+                    step: step.max(1),
+                    is_trial: false,
+                },
+            );
+            return;
         }
+        let Some(mut ceiling) = ceiling else { return };
+        // The ones that were added haven't asked yet, so the time until they may doesn't count.
+        if network.held {
+            ceiling.since = now;
+            self.ceilings.insert(network.id.clone(), ceiling);
+            return;
+        }
+        // Below it, or with streams that are still waiting for an answer, nothing is known of how
+        // the server takes this many.
+        if now.saturating_sub(ceiling.since) < ceiling.wait
+            || network.streams < ceiling.limit
+            || !mostly_answered(network)
+        {
+            return;
+        }
+        if ceiling.limit >= self.max_per_network {
+            self.ceilings.remove(&network.id);
+            return;
+        }
+        if ceiling.is_trial {
+            ceiling.wait = RECOVER_MS;
+            ceiling.step = ceiling.step.saturating_mul(2);
+        }
+        ceiling.limit = ceiling
+            .limit
+            .saturating_add(ceiling.step)
+            .min(self.max_per_network);
+        ceiling.since = now;
+        ceiling.is_trial = true;
+        self.ceilings.insert(network.id.clone(), ceiling);
     }
 
     /// Moves the disk's cap (see the rules above).
@@ -319,6 +376,11 @@ impl ConcurrencyController {
     }
 }
 
+/// Three in four of its streams or more have received data.
+fn mostly_answered(network: &NetworkSnapshot) -> bool {
+    u64::from(network.answered) * 4 >= u64::from(network.streams) * 3
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +404,7 @@ mod tests {
             answered: streams,
             refused: 0,
             served: streams,
+            held: false,
         }
     }
 
@@ -546,22 +609,130 @@ mod tests {
         );
     }
 
+    /// A pick of `wanted` at a server that takes `takes(now)` streams and refuses the rest, for
+    /// `ms`. The streams it ran after each look, and how many requests were refused in all.
+    fn at_a_server(wanted: u32, ms: Millis, takes: impl Fn(Millis) -> u32) -> (Vec<u32>, u32) {
+        let mut refusals = 0;
+        let (mut controller, mut streams) = (picked(wanted), wanted);
+        let mut counts = Vec::new();
+        for now in (0..=ms).step_by(LOOK_MS as usize) {
+            let refused = streams.saturating_sub(takes(now));
+            refusals += refused;
+            let networks = [refusing("a", streams, streams - refused, refused)];
+            for action in look(&mut controller, now, &networks) {
+                match action {
+                    Action::Add { count, .. } => streams += count,
+                    Action::Retire { count, .. } => streams -= count,
+                }
+            }
+            counts.push(streams);
+        }
+        (counts, refusals)
+    }
+
     #[test]
-    fn a_lowered_limit_climbs_back_by_one_a_minute_without_refusals_up_to_the_maximum() {
-        let mut controller = auto();
-        let mut tick = |now, a| look(&mut controller, now, &[a]);
-        assert_eq!(tick(0, refusing("a", 16, 10, 6)), [retire("a", 6)]);
-        assert_eq!(tick(RECOVER_MS - 1, network("a", 10)), []);
-        assert_eq!(tick(RECOVER_MS, network("a", 10)), [add("a", 1)]);
-        assert_eq!(tick(RECOVER_MS + 1, network("a", 11)), []);
-        assert_eq!(tick(2 * RECOVER_MS, network("a", 11)), [add("a", 1)]);
-        // Refused again at 12: back to 11, and the minute starts over.
-        assert_eq!(
-            tick(2 * RECOVER_MS + 1, refusing("a", 12, 11, 1)),
-            [retire("a", 1)]
+    fn a_server_that_refused_for_a_moment_soon_has_all_its_streams_back() {
+        for left in [1, 5, 20, 100, 127] {
+            let takes = |now| if now < 1_000 { left } else { 128 };
+            let (counts, _) = at_a_server(128, 60_000, takes);
+            assert_eq!(counts.iter().min(), Some(&left));
+            let back = position(&counts[1..], 128) as Millis * LOOK_MS;
+            assert!(back <= 45_000, "{left}: {back} ms");
+            assert_eq!(counts.last(), Some(&128));
+        }
+        let (counts, _) = at_a_server(128, 60_000, |now| if now < 1_000 { 20 } else { 128 });
+        assert!(position(&counts[1..], 128) as Millis * LOOK_MS <= 26_000);
+    }
+
+    #[test]
+    fn a_server_that_means_it_is_soon_asked_only_once_a_minute() {
+        for takes in [1, 6, 10, 64, 100] {
+            let hour = 3_600_000;
+            let (counts, refusals) = at_a_server(128, hour, |_| takes);
+            // What it takes is used nearly all of the time.
+            let full = counts.iter().filter(|count| **count >= takes).count();
+            assert!(full * 10 >= counts.len() * 9, "{takes}: {full}");
+            // The first ones, a few to find it out, and then one a minute.
+            assert!(refusals <= 128 + 64 + 70, "{takes}: {refusals}");
+        }
+    }
+
+    #[test]
+    fn refusals_now_and_then_do_not_wear_the_count_down() {
+        // One every 20 s, for an hour.
+        let mut streams = 128;
+        let mut controller = picked(128);
+        let mut counts = Vec::new();
+        for now in (0..3_600_000).step_by(LOOK_MS as usize) {
+            let refused = u32::from(now % 20_000 == 0);
+            let networks = [refusing("a", streams, streams - refused, refused)];
+            for action in look(&mut controller, now, &networks) {
+                match action {
+                    Action::Add { count, .. } => streams += count,
+                    Action::Retire { count, .. } => streams -= count,
+                }
+            }
+            counts.push(streams);
+        }
+        assert!(
+            counts.iter().min() >= Some(&120),
+            "{:?}",
+            counts.iter().min()
         );
-        assert_eq!(tick(3 * RECOVER_MS, network("a", 11)), []);
-        assert_eq!(tick(3 * RECOVER_MS + 1, network("a", 11)), [add("a", 1)]);
+        assert_eq!(counts.iter().max(), Some(&128));
+    }
+
+    #[test]
+    fn a_trial_is_only_judged_once_its_streams_were_allowed_to_ask() {
+        let mut controller = picked(128);
+        let held = |streams, answered| NetworkSnapshot {
+            held: true,
+            ..super::tests::answered("a", streams, answered)
+        };
+        look(&mut controller, 0, &[refusing("a", 128, 100, 28)]);
+        // Told to wait a minute: nothing is tried in it.
+        for now in (LOOK_MS..60_000).step_by(LOOK_MS as usize) {
+            assert_eq!(look(&mut controller, now, &[held(100, 100)]), []);
+        }
+        let tried = look(&mut controller, 60_000 + RECOVER_MS, &[network("a", 100)]);
+        assert_eq!(tried, [add("a", 28)]);
+        // The trial is refused, with another minute.
+        let at = 60_000 + RECOVER_MS + LOOK_MS;
+        look(&mut controller, at, &[refusing("a", 128, 100, 28)]);
+        look(&mut controller, at + 60_000, &[held(100, 100)]);
+        // So it is left alone for longer, and tried with fewer.
+        let next = at + 60_000 + 2 * RECOVER_MS;
+        assert_eq!(look(&mut controller, next - 1, &[network("a", 100)]), []);
+        assert_eq!(
+            look(&mut controller, next, &[network("a", 100)]),
+            [add("a", 25)]
+        );
+    }
+
+    #[test]
+    fn a_limit_is_only_raised_once_the_streams_are_at_it_and_served() {
+        let mut controller = picked(32);
+        look(&mut controller, 0, &[refusing("a", 32, 8, 24)]);
+        // Below it, or still waiting for answers: nothing is known.
+        look_with(&mut controller, 60_000, &[network("a", 5)], 0, None);
+        look(&mut controller, 60_000, &[answered("a", 8, 5)]);
+        assert_eq!(controller.limit(&"a".into()), 8);
+        // One that never gets an answer doesn't hold up the others.
+        assert_eq!(
+            look(&mut controller, 60_000, &[answered("a", 8, 7)]),
+            [add("a", 4)]
+        );
+    }
+
+    #[test]
+    fn a_pick_makes_up_for_lost_streams_past_one_without_an_answer() {
+        let mut controller = picked(128);
+        assert_eq!(
+            look(&mut controller, 0, &[answered("a", 20, 19)]),
+            [add("a", 108)]
+        );
+        // Most have none: something else is wrong.
+        assert_eq!(look(&mut controller, 0, &[answered("a", 20, 14)]), []);
     }
 
     #[test]
@@ -572,14 +743,13 @@ mod tests {
             look(&mut controller, RECOVER_MS, &[network("a", 7)]),
             [add("a", 1)]
         );
-        // Back at the maximum: nothing left to remember.
-        assert_eq!(
-            look(&mut controller, RECOVER_MS + 1, &[network("a", 8)]),
-            []
-        );
+        // Back at the maximum, and served there for a while: nothing left to remember.
+        look(&mut controller, RECOVER_MS + 1, &[network("a", 8)]);
+        assert!(!controller.ceilings.is_empty());
+        look(&mut controller, 2 * RECOVER_MS, &[network("a", 8)]);
         assert!(controller.ceilings.is_empty());
         assert_eq!(
-            look(&mut controller, RECOVER_MS + 2, &[network("a", 4)]),
+            look(&mut controller, 2 * RECOVER_MS + 1, &[network("a", 4)]),
             [add("a", 4)]
         );
     }
@@ -600,7 +770,7 @@ mod tests {
             [add("a", 1)]
         );
         assert_eq!(
-            look(&mut controller, 2 * RECOVER_MS, &[network("a", 4)]),
+            look(&mut controller, 3 * RECOVER_MS, &[network("a", 4)]),
             []
         );
     }
@@ -679,15 +849,17 @@ mod tests {
         let counts = run(
             auto(),
             32,
-            RECOVER_MS - LOOK_MS,
+            60_000,
             |now| (500..2_000).contains(&now),
             |now| if now == 0 { 2 } else { 0 },
         );
-        // Back at the 30 the server allowed at the disk's pace, not a stream a minute; never past
-        // it.
+        // Back at the 30 the server allowed at the disk's pace, and only from there on to more.
         assert_eq!(counts.iter().min(), Some(&8));
-        assert_eq!(counts.last(), Some(&30));
-        assert_eq!(counts[1..].iter().max(), Some(&30));
+        let climb = &counts[position(&counts, 8)..];
+        let back = position(climb, 30);
+        assert!(back as Millis * LOOK_MS >= DISK_RECOVER_MS);
+        assert!(climb[..back].iter().all(|count| *count < 30));
+        assert_eq!(counts.last(), Some(&32));
     }
 
     #[test]
@@ -695,12 +867,16 @@ mod tests {
         let counts = run(
             auto(),
             32,
-            RECOVER_MS,
+            60_000,
             |now| now < 2_000,
             |now| if now == DISK_PATIENCE_MS { 5 } else { 0 },
         );
         assert_eq!(counts.iter().min(), Some(&4));
-        assert_eq!(counts[1..].iter().max(), Some(&27));
+        // On the way back up it stops at the 27 that were left, before it tries more.
+        let climb = &counts[position(&counts, 4)..];
+        let back = position(climb, 27);
+        assert!(climb[..back].iter().all(|count| *count < 27));
+        assert_eq!(counts.last(), Some(&32));
     }
 
     #[test]
@@ -909,7 +1085,10 @@ mod tests {
                     let before = &networks[at];
                     if let Action::Add { .. } = action {
                         assert_eq!(before.refused, 0);
-                        assert_eq!(before.answered, before.streams);
+                        assert!(
+                            before.answered == before.streams
+                                || (choice != Streams::Auto && mostly_answered(before))
+                        );
                         added += count as usize;
                         if choice == Streams::Auto {
                             assert!(count <= before.streams, "at most doubles");

@@ -8,7 +8,8 @@ use multi_streams_types::error::{Error, ErrorKind};
 use multi_streams_types::ids::DownloadId;
 use multi_streams_types::progress::rewind_blocks;
 use multi_streams_types::state::{
-    BlockStatus, DownloadNetwork, FileValidators, NetworkStatus, ProbeSource, StartSource, Transfer,
+    BlockStatus, BrowserContext, DownloadNetwork, FileValidators, NetworkStatus, Probe,
+    ProbeSource, StartSource, Transfer,
 };
 use multi_streams_types::transfer::RunId;
 
@@ -21,6 +22,16 @@ use crate::start::{not_a_file, web_link};
 const REWIND: usize = 4;
 
 const CHANGED: &str = "The download changed while its new link was checked.";
+
+/// What a download is to go on with.
+pub(crate) enum NewSource {
+    Link(LinkRequest),
+    /// It was looked at already, and must not be again: some links work only once.
+    Checked {
+        probe: Box<Probe>,
+        browser: Option<BrowserContext>,
+    },
+}
 
 fn gigabytes(bytes: u64) -> String {
     format!("{:.2} GB", bytes as f64 / f64::from(1 << 30))
@@ -41,7 +52,7 @@ impl Core {
     pub async fn relink(
         self: &Rc<Self>,
         id: DownloadId,
-        link: LinkRequest,
+        link: NewSource,
         force: bool,
     ) -> Result<(), Error> {
         let must_pause = {
@@ -97,7 +108,7 @@ impl Core {
     async fn replace_link(
         self: &Rc<Self>,
         id: DownloadId,
-        link: LinkRequest,
+        link: NewSource,
         force: bool,
         must_pause: bool,
     ) -> Result<(), Error> {
@@ -178,7 +189,9 @@ impl Core {
         let core = self.clone();
         self.spawn(async move {
             let is_current = move |rt: &Runtime| is_live(rt, run);
-            let adopted = core.adopt_link(id, link, false, is_current).await;
+            let adopted = core
+                .adopt_link(id, NewSource::Link(link), false, is_current)
+                .await;
             core.end_check(id, Some(run));
             let fresh = match adopted {
                 // The same again: it is the link that is refused, not one that ran out.
@@ -207,18 +220,18 @@ impl Core {
     async fn adopt_link(
         self: &Rc<Self>,
         id: DownloadId,
-        link: LinkRequest,
+        link: NewSource,
         force: bool,
         is_current: impl Fn(&Runtime) -> bool,
     ) -> Result<NewLink, Error> {
-        if web_link(&link.url).is_none() {
+        let (url, browser) = match &link {
+            NewSource::Link(link) => (&link.url, &link.browser),
+            NewSource::Checked { probe, browser } => (&probe.final_url, browser),
+        };
+        if web_link(url).is_none() {
             return Err(not_a_file());
         }
-        if link
-            .browser
-            .as_ref()
-            .is_some_and(|b| !browser::is_usable(b))
-        {
+        if browser.as_ref().is_some_and(|b| !browser::is_usable(b)) {
             return Err(refused(
                 "The browser’s details for this download couldn’t be read.",
             ));
@@ -232,14 +245,17 @@ impl Core {
         });
         let (own_browser, total_bytes, is_splittable) = known.ok_or_else(no_such_download)?;
         // A fresh link from the same place usually needs the same sign-in.
-        let browser = link.browser.or(own_browser);
-        let probe = self
-            .http
-            .probe(LinkRequest {
-                url: link.url,
-                browser: browser.clone(),
-            })
-            .await?;
+        let browser = browser.clone().or(own_browser);
+        let probe = match link {
+            NewSource::Checked { probe, .. } => *probe,
+            NewSource::Link(link) => {
+                let link = LinkRequest {
+                    url: link.url,
+                    browser: browser.clone(),
+                };
+                self.http.probe(link).await?
+            }
+        };
         if probe.source != ProbeSource::Http {
             return Err(not_a_file());
         }

@@ -12,7 +12,9 @@ use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, FontWeight, Hsla, Role, SharedString, Window, div, px};
+use gpui_kit::{
+    AnyElement, Context, FontWeight, Hsla, Pixels, Role, SharedString, Window, div, px,
+};
 use multi_streams_types::display_path::to_display_path;
 use multi_streams_types::format::{
     Connections, format_bytes, format_duration, format_speed, format_speed_limit,
@@ -63,6 +65,9 @@ struct NetworkView {
     stream_count: usize,
     proxy: Option<String>,
 }
+
+/// How high the speeds are next to the chunks.
+const STRIP: Pixels = px(58.);
 
 /// Everything the parts below show of one download, read from the engine's state once a frame.
 struct View {
@@ -691,7 +696,14 @@ impl Shell {
             .into_any_element()
     }
 
-    fn chart(&self, view: &View, look: &Look, inks: &Inks, cx: &mut Context<Self>) -> AnyElement {
+    fn chart(
+        &self,
+        view: &View,
+        look: &Look,
+        inks: &Inks,
+        height: Option<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let fastest = (0..multi_streams_types::state::SPEED_HISTORY_SECONDS)
             .map(|slot| {
                 let at =
@@ -715,7 +727,12 @@ impl Shell {
                 .iter()
                 .map(|(name, colour, samples)| Series {
                     name: name.clone(),
-                    colour: *colour,
+                    // Only the lines are faded: the words above them are to be read.
+                    colour: if view.is_running || view.is_done {
+                        *colour
+                    } else {
+                        colour.opacity(0.45)
+                    },
                     samples: samples.clone(),
                 })
                 .collect(),
@@ -726,28 +743,20 @@ impl Shell {
                 size: px(11.),
             },
         };
-        column()
-            .size_full()
-            .gap(px(4.))
-            .child(
-                soft(view.ends.title(), look)
-                    .flex_none()
-                    .text_color(inks.soft),
-            )
-            .child(
-                div()
-                    .id("chart")
-                    .role(Role::Image)
-                    .aria_label(view.ends.told(&view.speed, &fastest))
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .when(!view.is_running && !view.is_done, |this| this.opacity(0.45))
-                    .on_mouse_move(cx.listener(|this, _, _, cx| this.redraw_soon(cx)))
-                    .on_hover(cx.listener(|this, _, _, cx| this.redraw_soon(cx)))
-                    .child(chart)
-                    .on_prepaint(remember("chart")),
-            )
+        div()
+            .id("chart")
+            .role(Role::Image)
+            .aria_label(view.ends.told(&view.speed, &fastest))
+            .flex_none()
+            .w_full()
+            .map(|this| match height {
+                Some(height) => this.h(height),
+                None => this.h_full(),
+            })
+            .on_mouse_move(cx.listener(|this, _, _, cx| this.redraw_soon(cx)))
+            .on_hover(cx.listener(|this, _, _, cx| this.redraw_soon(cx)))
+            .child(chart)
+            .on_prepaint(remember("chart"))
             .into_any_element()
     }
 
@@ -1097,6 +1106,18 @@ impl Shell {
         )
     }
 
+    /// The chunks, or the speeds in their place for a file that isn't fetched in chunks.
+    fn chunks_or_chart(
+        &self,
+        view: &View,
+        look: &Look,
+        inks: &Inks,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.blocks(view, look, inks, cx)
+            .unwrap_or_else(|| self.chart(view, look, inks, None, cx))
+    }
+
     fn places(&self, view: &View, look: &Look, inks: &Inks) -> AnyElement {
         let line = |id: &'static str, name: &'static str, text: &str| {
             read_as(row().id(id), format!("{name}: {text}"))
@@ -1151,13 +1172,13 @@ impl Shell {
                 this.child(self.progress(&view, look, &inks, 8.))
             })
             .child(self.speed(&view, look, &inks, 30., false, cx))
+            .child(self.chart(&view, look, &inks, Some(STRIP), cx))
             .child(self.facts(&view, look, &inks))
-            .child(div().h(px(150.)).child(self.chart(&view, look, &inks, cx)))
             .children(self.streams(&view, look, &inks, window, cx))
             .child(self.network_rows(&view, look, cx))
             .children(
                 self.blocks(&view, look, &inks, cx)
-                    .map(|blocks| div().h(px(150.)).child(blocks)),
+                    .map(|blocks| div().h(px(260.)).child(blocks)),
             )
             .child(self.places(&view, look, &inks))
             .into_any_element()
@@ -1174,10 +1195,14 @@ impl Shell {
         let Some(view) = self.view(look, &inks, cx) else {
             return div().into_any_element();
         };
+        let has_chunks = !view.cells.is_empty();
         let left = column()
             .min_h_full()
             .gap(px(8.))
             .child(self.speed(&view, look, &inks, 32., false, cx))
+            .when(has_chunks, |this| {
+                this.child(self.chart(&view, look, &inks, Some(STRIP), cx))
+            })
             .child(self.facts(&view, look, &inks))
             .child(div().flex_1())
             .child(self.places(&view, look, &inks));
@@ -1188,20 +1213,11 @@ impl Shell {
             .flex_none()
             .h_full()
             .child(left);
-        let middle = column()
+        let middle = div()
             .flex_1()
             .min_w_0()
-            .gap(px(10.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.chart(&view, look, &inks, cx)),
-            )
-            .children(
-                self.blocks(&view, look, &inks, cx)
-                    .map(|blocks| div().h(px(100.)).flex_none().child(blocks)),
-            );
+            .h_full()
+            .child(self.chunks_or_chart(&view, look, &inks, cx));
         let right = crate::ui::scroller("parts")
             .w(px(388.))
             .pr(px(14.))
@@ -1282,7 +1298,7 @@ impl Shell {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(self.chart(&view, look, &inks, cx)),
+                            .child(self.chunks_or_chart(&view, look, &inks, cx)),
                     ),
             )
             .when(!view.is_done, |this| {
@@ -1301,12 +1317,11 @@ impl Shell {
             .gap(px(14.))
             .child(self.actions(&view, cx))
             .children(self.troubles(&view, look))
+            .when(!view.cells.is_empty(), |this| {
+                this.child(self.chart(&view, look, &inks, Some(STRIP), cx))
+            })
             .child(self.facts(&view, look, &inks))
             .child(self.network_rows(&view, look, cx))
-            .children(
-                self.blocks(&view, look, &inks, cx)
-                    .map(|blocks| div().h(px(130.)).child(blocks)),
-            )
             .child(self.places(&view, look, &inks))
             .into_any_element()
     }

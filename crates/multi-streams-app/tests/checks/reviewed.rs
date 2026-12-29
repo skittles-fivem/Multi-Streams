@@ -21,7 +21,7 @@ async fn open(size: (i32, i32), cx: &mut AsyncApp) -> Outcome<Rig> {
     Rig::open(scene::snapshot(), size, cx).await
 }
 
-async fn picture(rig: &mut Rig, name: &str) -> Outcome {
+pub async fn picture(rig: &mut Rig, name: &str) -> Outcome {
     let Ok(folder) = std::env::var("MULTI_STREAMS_PICTURES") else {
         return Ok(());
     };
@@ -433,6 +433,35 @@ pub async fn a_long_network_name_stays_off_the_chart(cx: &mut AsyncApp) -> Outco
         );
         check!(chip.right() <= px(1280.), "{design:?}: beyond the edge");
         picture(&mut rig, &format!("chip-{}", design.number())).await?;
+    }
+    rig.close()
+}
+
+pub async fn the_speeds_take_the_room_where_there_are_no_chunks(cx: &mut AsyncApp) -> Outcome {
+    let mut rig = Rig::open(scene::snapshot(), (1280, 1000), cx).await?;
+    for (filter, file, has_chunks) in [
+        ("Finished 2", "node-v26.2.0-x64.msi", false),
+        ("In progress 5", "dataset-2026-part-3.tar.zst", true),
+    ] {
+        rig.wear(Design::Harbour, false);
+        rig.settle().await;
+        rig.click(&format!("filters-{filter}")).await?;
+        rig.settle().await;
+        rig.click(&format!("row-{file}")).await?;
+        for design in [Design::Harbour, Design::Skyline] {
+            rig.wear(design, false);
+            rig.settle().await;
+            let chart = rig.place("chart")?.ok_or("no chart")?;
+            check!(
+                (chart.size.height < px(80.)) == has_chunks,
+                "{design:?}: {file}'s chart is {chart:?}"
+            );
+            check!(
+                rig.place("blocks")?.is_some() == has_chunks,
+                "{design:?}: {file}'s chunks"
+            );
+            picture(&mut rig, &format!("room-{}-{has_chunks}", design.number())).await?;
+        }
     }
     rig.close()
 }

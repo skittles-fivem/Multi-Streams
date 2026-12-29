@@ -23,6 +23,11 @@ harness = false
 [[test]]
 name = "real"
 
+[[test]]
+name = "chrome"
+# To say why it was skipped.
+harness = false
+
 [dependencies]
 gpui = "=0.3.0"
 gpui-kit = "=1.1.0"
@@ -42,6 +47,7 @@ windows-sys = { version = "=0.101.0", features = [
 ] }
 
 [dev-dependencies]
+multi-streams-bridge = { path = "../multi-streams-bridge" }
 multi-streams-testkit = { path = "../multi-streams-testkit" }
 multi-streams-types = { path = "../multi-streams-types", features = ["fakes"] }
 sha2 = "=0.10.9"

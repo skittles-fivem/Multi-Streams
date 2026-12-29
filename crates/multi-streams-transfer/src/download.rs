@@ -124,7 +124,7 @@ pub struct Downloader<L> {
     /// When a network last showed that it works, or came into use.
     alive_at: BTreeMap<NetworkId, Instant>,
     /// Until when the server wants no new request over a network.
-    hold_until: BTreeMap<NetworkId, Instant>,
+    holds: BTreeMap<NetworkId, Hold>,
     /// It asked the manager to fail the download, which will stop it.
     given_up: bool,
     next_stream: u32,
@@ -165,8 +165,27 @@ struct Runner {
     /// Since the last tick.
     refused: bool,
     served: bool,
+    /// How often in a row it got no answer while others got data.
+    silences: u32,
     /// Leaves the list once its worker has ended.
     retiring: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Hold {
+    until: Instant,
+    /// How many streams there were when it began.
+    of: usize,
+    /// How many it had been serving were told to wait too, with no new request served since.
+    lost: usize,
+}
+
+impl Hold {
+    /// One or a few that lost their place to others are a few too many. When it is half of them,
+    /// the server wants no requests at all.
+    fn is_for_all(self) -> bool {
+        self.lost >= 2 && self.lost * 2 >= self.of
+    }
 }
 
 enum Doing {
@@ -186,6 +205,8 @@ struct Attempt {
     counts: Arc<Counts>,
     cancel: watch::Sender<bool>,
     called_off: Option<CallOff>,
+    /// Its silence was counted.
+    was_silent: bool,
     /// How much of the counts was dealt with.
     arrived: u64,
     written: u64,
@@ -328,7 +349,7 @@ impl<L: Links> Downloader<L> {
             ahead: BTreeMap::new(),
             were_on: BTreeSet::new(),
             alive_at: BTreeMap::new(),
-            hold_until: BTreeMap::new(),
+            holds: BTreeMap::new(),
             given_up: false,
             next_stream: 0,
             next_attempt: 0,
@@ -350,6 +371,8 @@ impl<L: Links> Downloader<L> {
         self.avoid.clear();
         self.ahead.clear();
         self.were_on.clear();
+        // Which streams were welcome isn't known any more, but how many are is.
+        self.holds.retain(|_, hold| hold.is_for_all());
         self.disk.reset();
         self.links.reset();
         self.given_up = false;
@@ -747,6 +770,7 @@ impl<L: Links> Downloader<L> {
                 busy_since: None,
                 refused: false,
                 served: false,
+                silences: 0,
                 retiring: false,
             };
             self.runners.insert(id, runner);
@@ -854,12 +878,14 @@ impl<L: Links> Downloader<L> {
                 let attempt = runner.attempt.as_ref();
                 attempt.is_some_and(|attempt| attempt.counts.write_waiting())
             });
+            let is_held = self.holds.get(&id).is_some_and(|hold| hold.until > cx.now);
             networks.push(NetworkSnapshot {
                 id,
                 streams: u32::try_from(live.len()).unwrap_or(u32::MAX),
                 answered: count(|runner| runner.answered),
                 refused: count(|runner| runner.refused),
                 served: count(|runner| runner.served),
+                held: is_held,
             });
         }
         self.disk.sample(now, writing, held);
@@ -957,8 +983,17 @@ impl<L: Links> Downloader<L> {
             if silent {
                 unreachable |= self.mark_unreachable(&network, cx);
                 // The server took the connection and left it waiting, as some do with one too many.
+                // For one it has served before, a single answer may just be slow in coming.
                 if let Some(runner) = self.runners.get_mut(&id) {
-                    runner.refused = true;
+                    if let Some(attempt) = &mut runner.attempt
+                        && !attempt.was_silent
+                    {
+                        attempt.was_silent = true;
+                        runner.silences += 1;
+                    }
+                    if !runner.answered || runner.silences > 1 {
+                        runner.refused = true;
+                    }
                 }
             }
             let refreshes = self.refreshes.get(&block).copied().unwrap_or(0);
@@ -1133,9 +1168,15 @@ impl<L: Links> Downloader<L> {
             .map(|(block, parts)| (*block, parts.iter().map(|part| part.segment).collect()))
             .collect();
         for (id, network) in wanting {
-            let hold = self.hold_until.get(&network);
-            let hold = hold.map_or(Duration::ZERO, |until| {
-                until.saturating_duration_since(cx.now)
+            // If one stream too many was told to wait, those the server goes on serving were not.
+            let is_welcome = self.runners[&id].answered
+                && self.alive_at.get(&network).is_some_and(|at| {
+                    cx.now.saturating_duration_since(*at) < self.tools.timings.silent
+                });
+            let hold = self.holds.get(&network);
+            let hold = hold.filter(|hold| hold.is_for_all() || !is_welcome);
+            let hold = hold.map_or(Duration::ZERO, |hold| {
+                hold.until.saturating_duration_since(cx.now)
             });
             if hold > Duration::ZERO {
                 // A little apart from the others.
@@ -1259,6 +1300,7 @@ impl<L: Links> Downloader<L> {
             counts,
             cancel,
             called_off: None,
+            was_silent: false,
             arrived: 0,
             written: 0,
         });
@@ -1307,6 +1349,7 @@ impl<L: Links> Downloader<L> {
         let counts = attempt.counts.clone();
         let new = arrived - attempt.arrived;
         let landed = written > attempt.written;
+        let is_first = attempt.arrived == 0 && new > 0;
         attempt.arrived = arrived;
         attempt.written = written;
         let block = attempt.block;
@@ -1314,6 +1357,13 @@ impl<L: Links> Downloader<L> {
         if new > 0 {
             runner.answered = true;
             runner.served = true;
+            runner.silences = 0;
+            if is_first
+                && let Some(hold) = self.holds.get_mut(&network)
+                && !hold.is_for_all()
+            {
+                hold.lost = 0;
+            }
             self.alive_at.insert(network.clone(), cx.now);
             cx.arrived(id, &network, new);
             let mut networks = cx.download.info.networks.iter_mut();
@@ -1780,6 +1830,8 @@ impl<L: Links> Downloader<L> {
         }
         let gives_up = !refusal.connection && runner.strikes > MAX_STRIKES && !waiting_out;
         let failures = runner.failures;
+        let was_served = runner.answered;
+        let live = self.live(cx.download, network).len();
         self.let_go(id, got_nothing, cx);
         if gives_up {
             self.retire_one(id, cx);
@@ -1805,8 +1857,13 @@ impl<L: Links> Downloader<L> {
             let asked = asked.min(MAX_RETRY_AFTER);
             wait = wait.max(asked);
             let until = cx.now + asked;
-            let hold = self.hold_until.entry(network.clone()).or_insert(until);
-            *hold = until.max(*hold);
+            let current = self.holds.get(network).filter(|hold| hold.until > cx.now);
+            let hold = Hold {
+                until: current.map_or(until, |hold| hold.until.max(until)),
+                of: current.map_or(live, |hold| hold.of),
+                lost: current.map_or(0, |hold| hold.lost) + usize::from(was_served),
+            };
+            self.holds.insert(network.clone(), hold);
         }
         self.rest(id, wait, cx);
     }

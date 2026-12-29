@@ -737,7 +737,7 @@ fn a_busy_server_is_left_alone_for_as_long_as_it_asks() {
 }
 
 #[test]
-fn what_one_stream_is_asked_to_wait_all_of_its_network_wait() {
+fn what_one_stream_is_asked_to_wait_the_others_do_not_wait() {
     let origin = Origin::new(20 * 64 * 1024).rate(MIB);
     origin.rule(|request| match request.n {
         5 => Fault::Busy(503, "1".into()),
@@ -753,12 +753,14 @@ fn what_one_stream_is_asked_to_wait_all_of_its_network_wait() {
     rig.complete(&origin);
     let log = origin.log();
     let asked = log[4].at;
-    // One may have been on its way.
+    // The other one is served, so it goes on in that second.
     let early = log.iter().filter(|entry| {
         let after = entry.at.saturating_duration_since(asked);
         after > ms(40) && after < ms(950)
     });
-    assert_eq!(early.count(), 0);
+    assert!(early.count() > 1);
+    // And the one that was asked isn't among them.
+    assert_eq!(rig.retries(), 1);
 }
 
 #[test]

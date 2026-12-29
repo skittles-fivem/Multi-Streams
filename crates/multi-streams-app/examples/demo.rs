@@ -331,6 +331,7 @@ fn main() {
             downloads_folder: r"C:\Users\Someone\Downloads".into(),
             home: r"C:\Users\Someone".into(),
             registration: None,
+            extension_folder: r"C:\no such folder".into(),
             contrast: multi_streams_app::sys::contrast,
             version: "demo".into(),
             probe_after: Duration::from_millis(600),

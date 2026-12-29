@@ -17,12 +17,12 @@ use gpui_kit::component::time_field::TimeField;
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Entity, FocusHandle, PathPromptOptions, Role, SharedString, Window, div,
-    px,
+    AnyElement, ClipboardItem, Context, Entity, FocusHandle, PathPromptOptions, Role, SharedString,
+    Window, div, px,
 };
 use multi_streams_types::data_limits::next_data_reset;
 use multi_streams_types::display_path::to_display_path;
-use multi_streams_types::engine::Command;
+use multi_streams_types::engine::{BrowserAccess, Command};
 use multi_streams_types::error::Error;
 use multi_streams_types::format::format_data_usage;
 use multi_streams_types::ids::NetworkId;
@@ -36,6 +36,7 @@ use multi_streams_types::state::{
 use super::servers::ServersPage;
 use super::{Form, found, labelled, open_form, room_for_parts};
 use crate::desk::{Desk, Entry, Registration, is_empty};
+use crate::extension;
 use crate::item::plain;
 use crate::look::{Design, Look};
 use crate::networks::Face;
@@ -51,6 +52,7 @@ pub enum Page {
     Look,
     Schedule,
     Servers,
+    Browser,
     Network(NetworkId),
 }
 
@@ -203,6 +205,9 @@ pub struct SettingsForm {
     at_once: usize,
     folder: Option<PathBuf>,
     theme: Option<Theme>,
+    start_from_browser: bool,
+    /// Its files are being written, for the user to load them in the browser.
+    is_writing: bool,
     schedule: ScheduleDraft,
     networks: BTreeMap<NetworkId, NetworkDraft>,
     servers: Entity<ServersPage>,
@@ -351,6 +356,8 @@ impl SettingsForm {
             at_once: settings.downloads_at_once.get(),
             folder: settings.default_destination_dir.clone(),
             theme: settings.theme,
+            start_from_browser: settings.start_from_browser,
+            is_writing: false,
             schedule: ScheduleDraft::new(&schedule, style, window, cx),
             networks,
             theme_focus: cx.focus_handle().tab_stop(true),
@@ -371,6 +378,7 @@ impl SettingsForm {
             (Page::All, "General".to_owned()),
             (Page::Schedule, "Schedule".to_owned()),
             (Page::Servers, "Servers".to_owned()),
+            (Page::Browser, "Browser".to_owned()),
             (Page::Look, "Appearance & Windows".to_owned()),
         ];
         let faces = self.desk.read(cx).faces();
@@ -421,6 +429,10 @@ impl SettingsForm {
         patch.default_destination_dir =
             (self.folder != saved.default_destination_dir).then(|| self.folder.clone());
         patch.theme = (self.theme != saved.theme).then_some(self.theme);
+        patch.start_from_browser = (self.start_from_browser != saved.start_from_browser)
+            .then_some(self.start_from_browser);
+        // The user has seen them here, and pressed Save.
+        patch.were_lost = saved.were_lost.then_some(false);
         let mut all = saved.network_preferences.clone();
         for (id, draft) in &self.networks {
             let mut mine = all.get(id).cloned().unwrap_or_default();
@@ -500,6 +512,37 @@ impl SettingsForm {
                 match done {
                     Ok(()) => this.said = Some("Multi Streams is in the Start menu now."),
                     Err(error) => this.error = Some(plain(error.user_text())),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Writes the extension's files and shows them in Explorer.
+    fn get_extension(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.is_writing, true) {
+            return;
+        }
+        self.error = None;
+        self.said = None;
+        cx.notify();
+        let parts = self.desk.read(cx).parts();
+        let (folder, shell) = (parts.extension_folder.clone(), parts.shell.clone());
+        let work = cx.background_spawn(async move {
+            extension::write(&folder).map_err(|error| Error::from_disk(&error))?;
+            // Not being shown is no reason to do without them: the path can be copied.
+            Ok::<_, Error>(shell.reveal(&folder))
+        });
+        cx.spawn(async move |this, cx| {
+            let done = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_writing = false;
+                match done {
+                    Ok(Ok(())) => this.said = Some("The extension’s folder is open in Explorer."),
+                    Ok(Err(error)) | Err(error) => {
+                        this.error = Some(plain(error.user_text()));
+                    }
                 }
                 cx.notify();
             });
@@ -969,6 +1012,114 @@ impl SettingsForm {
             .into_any_element()
     }
 
+    fn browser_page(&self, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let desk = self.desk.read(cx);
+        let folder = desk.parts().extension_folder.to_string_lossy().into_owned();
+        let shown = plain(&to_display_path(&folder, desk.home()));
+        let state = match (desk.state().browser, desk.settings().browser_extension_used) {
+            (BrowserAccess::PortsTaken, _) => warning(
+                "extension-state",
+                "The browser can’t reach Multi Streams: other programs use ports 19388 to 19390. \
+                 Close them, and this mends itself.",
+                look,
+            ),
+            (_, true) => note(
+                "extension-state",
+                "The extension has connected. Closing the window now leaves Multi Streams in the \
+                 tray, where the browser can still reach it.",
+                look,
+            ),
+            (_, false) => note(
+                "extension-state",
+                "The extension hasn’t connected yet.",
+                look,
+            ),
+        };
+        let start = Switch::new("start-from-browser")
+            .label("Start downloads from the browser right away")
+            .checked(self.start_from_browser)
+            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                this.start_from_browser = *on;
+                cx.notify();
+            }));
+        let get = Button::new("get-extension")
+            .label("Get the extension")
+            .outline()
+            .small()
+            .loading(self.is_writing)
+            .on_click(cx.listener(|this, _, _, cx| this.get_extension(cx)));
+        let copy = |id: &'static str, label: &'static str, name: &'static str, text: String| {
+            let said = "Copied.";
+            let button = Button::new(id)
+                .label(label)
+                .ghost()
+                .small()
+                .accessibility_label(name)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    this.said = Some(said);
+                    cx.notify();
+                }));
+            found(id, button)
+        };
+        let step = |text: String, copy: Option<AnyElement>| {
+            row()
+                .gap(px(8.))
+                .child(crate::ui::said(text).flex_1().min_w_0())
+                .children(copy)
+        };
+        column()
+            .gap(px(14.))
+            .child(
+                column()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .child(start)
+                            .on_prepaint(remember("start-from-browser")),
+                    )
+                    .child(soft_said(
+                        "They go to the usual folder. When this is off, or one can’t start, the \
+                         New download form opens for it.",
+                        look,
+                    )),
+            )
+            .child(
+                column()
+                    .gap(px(8.))
+                    .child(caption("Chrome extension", look, &look.main))
+                    .child(state)
+                    .child(row().child(found("get-extension", get)))
+                    .child(step(
+                        format!("Its folder is {shown}. Then, in Chrome:"),
+                        Some(copy(
+                            "copy-extension-folder",
+                            "Copy path",
+                            "Copy the path of the extension’s folder",
+                            folder,
+                        )),
+                    ))
+                    .child(step(
+                        "1. Open chrome://extensions.".into(),
+                        Some(copy(
+                            "copy-extensions-page",
+                            "Copy address",
+                            "Copy the address chrome://extensions",
+                            "chrome://extensions".into(),
+                        )),
+                    ))
+                    .child(step(
+                        "2. Switch on Developer mode, at the top right.".into(),
+                        None,
+                    ))
+                    .child(step(
+                        "3. Click Load unpacked and choose the folder.".into(),
+                        None,
+                    )),
+            )
+            .into_any_element()
+    }
+
     fn network_page(
         &self,
         face: &Face,
@@ -1268,6 +1419,7 @@ impl Render for SettingsForm {
             Page::All => self.all_page(&look, cx),
             Page::Schedule => self.schedule_page(&look, cx),
             Page::Servers => self.servers.clone().into_any_element(),
+            Page::Browser => self.browser_page(&look, cx),
             Page::Look => self.look_page(&look, window, cx),
             Page::Network(id) => match (faces.get(id), self.networks.get(id)) {
                 (Some(face), Some(draft)) => self.network_page(face, draft, &look, window, cx),

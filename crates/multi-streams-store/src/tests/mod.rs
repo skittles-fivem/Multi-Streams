@@ -9,6 +9,7 @@ mod servers;
 mod settings;
 mod uploads;
 mod usage;
+mod waiting;
 
 use std::collections::BTreeMap;
 use std::fs;

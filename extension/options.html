@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Multi Streams options</title>
+    <link rel="stylesheet" href="ui.css" />
+    <style>
+      main {
+        max-width: 620px;
+        margin: 0 auto;
+        padding: 40px 20px;
+        display: grid;
+        gap: 14px;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      h1 {
+        font-size: 20px;
+      }
+      h2 {
+        margin-top: 12px;
+        font-size: 14px;
+      }
+      #size {
+        width: 72px;
+      }
+      #site {
+        flex: 1;
+        min-width: 0;
+      }
+      #sites {
+        list-style: none;
+      }
+      #sites .row {
+        border-top: 1px solid var(--line);
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <img src="icons/icon-48.png" width="36" height="36" alt="" />
+        <h1>Multi Streams</h1>
+      </header>
+      <h2>Downloads</h2>
+      <div class="card">
+        <label class="row">
+          <span class="text">
+            <strong>Send downloads to Multi Streams</strong>
+            <span class="soft">While Multi Streams isn’t open, the browser keeps them.</span>
+          </span>
+          <input type="checkbox" role="switch" id="capture" />
+        </label>
+        <div class="row">
+          <label class="text" for="skip">
+            <strong>Skip small files</strong>
+            <span class="soft">The browser downloads files smaller than this itself.</span>
+          </label>
+          <input type="number" id="size" min="1" step="1" aria-label="Smallest size in megabytes" />
+          <span class="soft">MB</span>
+          <input type="checkbox" role="switch" id="skip" />
+        </div>
+      </div>
+      <h2>Sites that keep their downloads</h2>
+      <div class="card">
+        <form class="row" id="add">
+          <input type="text" id="site" placeholder="example.com" aria-label="Site to add" />
+          <button type="submit">Add</button>
+        </form>
+        <p class="row warn" id="wrong" role="alert" hidden>
+          That isn’t a site’s name. Enter one like example.com, or a whole address like http://nas/.
+        </p>
+        <ul id="sites"></ul>
+      </div>
+      <p class="soft">
+        Subdomains are included. “Download with Multi Streams” in a link’s right-click menu still
+        works on these sites.
+      </p>
+    </main>
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

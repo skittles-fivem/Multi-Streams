@@ -19,7 +19,7 @@ use multi_streams_types::ids::NetworkId;
 use multi_streams_types::state::{BrowserContext, FileValidators};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use crate::client::{Answer, Client, SendError, broken, parse, read_all, stalled};
+use crate::client::{Answer, Client, Reach, SendError, broken, parse, read_all, stalled};
 use crate::headers::request_headers;
 use crate::range::{content_length, content_range, retry_after};
 use crate::version::{Check, Version, changed, compare, is_labelled, validators};
@@ -245,6 +245,7 @@ impl HttpSession {
     async fn ask(&mut self, link: &Link, range: Option<&str>) -> Result<Answer, SessionError> {
         let mut url = parse(&link.url).map_err(SessionError::WrongAnswer)?;
         let mut redirects = 0;
+        let mut reach = Reach::new(link.browser.is_some());
         loop {
             let mut headers = request_headers(&url, link.browser.as_ref());
             if let Some(range) = range.and_then(|range| HeaderValue::from_str(range).ok()) {
@@ -253,7 +254,7 @@ impl HttpSession {
             // Connecting included. That has a shorter time of its own, so that a network which
             // can't get through is found out before a slow server would be.
             let deadline = Instant::now() + self.source.timings.stall;
-            let answer = self.client.get(&url, headers, deadline).await;
+            let answer = self.client.get(&url, headers, reach, deadline).await;
             let answer = answer.map_err(|error| match error {
                 SendError::NoRoute(error) => SessionError::NoRoute(error),
                 SendError::Connection(error) => SessionError::Connection(error),
@@ -269,6 +270,7 @@ impl HttpSession {
                     "Too many redirects for range request",
                 )));
             };
+            reach.went_to(&answer);
             url = next.map_err(SessionError::WrongAnswer)?;
             redirects += 1;
             let came = self.client.skip(answer, deadline).await;

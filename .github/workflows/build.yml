@@ -98,6 +98,14 @@ jobs:
           cat > notes.md <<'NOTES'
           Web downloads and FTP uploads for 64-bit Windows. Nothing gets installed: download `multi-streams.exe` and open it.
 
+          New in 0.2.0:
+
+          - Takes over the downloads you click in Chrome. Open **Settings**, **Browser**, **Get the extension**; the README has the steps.
+          - Streams a server turned away come back within seconds, not one a minute, and one that is told to wait no longer stops the others.
+          - A new download page: large chunks, and the speed as a small strip.
+
+          Good to know:
+
           - The program isn't code-signed, so SmartScreen may warn about it. `multi-streams.exe.sha256` has the checksum.
           - It hasn't been tried on a real PS5 yet, so start with a small file.
           NOTES

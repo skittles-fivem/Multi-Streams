@@ -172,25 +172,19 @@ fn first_slot(series: &[Series]) -> Option<usize> {
     (longest >= 2).then(|| SLOTS.saturating_sub(longest))
 }
 
-/// What the readout says for a place along the chart: when, and each network's speed.
-fn readout(series: &[Series], ends: Ends, unit: SpeedUnit, along: f32) -> Option<Vec<String>> {
-    let slot = (along.clamp(0.0, 1.0) * (SLOTS - 1) as f32).round() as usize;
-    let speeds: Vec<(&str, f64)> = series
-        .iter()
-        .filter_map(|line| Some((line.name.as_str(), line.at(slot)?)))
-        .collect();
+/// What the line above the chart says for a place along it: when, and how fast it was in all.
+fn readout(series: &[Series], ends: Ends, unit: SpeedUnit, along: f32) -> Option<String> {
+    let slot = slot_at(along);
+    let speeds: Vec<f64> = series.iter().filter_map(|line| line.at(slot)).collect();
     if speeds.is_empty() {
         return None;
     }
-    let mut lines = vec![ends.before(SLOTS - 1 - slot)];
-    for (name, speed) in &speeds {
-        lines.push(format!("{name} {}", format_speed(*speed, unit)));
-    }
-    if speeds.len() > 1 {
-        let total: f64 = speeds.iter().map(|(_, speed)| speed).sum();
-        lines.push(format!("Total {}", format_speed(total, unit)));
-    }
-    Some(lines)
+    let total = format_speed(speeds.iter().sum(), unit);
+    Some(format!("{} · {total}", ends.before(SLOTS - 1 - slot)))
+}
+
+fn slot_at(along: f32) -> usize {
+    (along.clamp(0.0, 1.0) * (SLOTS - 1) as f32).round() as usize
 }
 
 impl SpeedChart {
@@ -302,49 +296,16 @@ impl SpeedChart {
         }
     }
 
-    /// Points at a moment and says what the speeds were.
-    fn paint_pointer(&self, frame: &ChartFrame, window: &mut Window, cx: &mut App) {
-        let Some(pointer) = frame.pointer else {
-            return;
-        };
+    /// Points at a moment. Returns what the speed was then.
+    fn paint_pointer(&self, frame: &ChartFrame, window: &mut Window) -> Option<String> {
         let plot = frame.plot;
-        let along = (pointer.x - plot.left()) / plot.size.width;
-        let Some(lines) = readout(&self.series, self.ends, self.unit, along) else {
-            return;
-        };
-        let last = (SLOTS - 1) as f32;
-        let x = plot.left() + plot.size.width * ((along * last).round() / last);
+        let along = (frame.pointer?.x - plot.left()) / plot.size.width;
+        let words = readout(&self.series, self.ends, self.unit, along)?;
+        let part = slot_at(along) as f32 / (SLOTS - 1) as f32;
+        let x = plot.left() + plot.size.width * part;
         let upright = Bounds::new(point(x, plot.top()), size(px(1.), plot.size.height));
         window.paint_quad(fill(upright, self.inks.soft));
-
-        let longest = lines.iter().map(|line| line.chars().count()).max();
-        let row = self.pen.size * 1.45;
-        let wide = self.pen.size * (longest.unwrap_or(0) as f32 * 0.62) + px(16.);
-        let tall = row * lines.len() as f32 + px(8.);
-        let left = if along < 0.5 {
-            x + px(6.)
-        } else {
-            x - px(6.) - wide
-        };
-        let card = Bounds::new(point(left, plot.top()), size(wide, tall));
-        window.paint_quad(quad(
-            card,
-            px(4.),
-            self.inks.surface,
-            px(1.),
-            self.inks.line,
-            Default::default(),
-        ));
-        for (index, line) in lines.into_iter().enumerate() {
-            let colour = if index == 0 {
-                self.inks.soft
-            } else {
-                self.inks.ink
-            };
-            let at = point(left + px(8.), plot.top() + px(4.) + row * index as f32);
-            self.pen
-                .write(line, colour, at, TextAlign::Left, window, cx);
-        }
+        Some(words)
     }
 }
 
@@ -387,15 +348,13 @@ impl Element for SpeedChart {
         _: &mut App,
     ) -> ChartFrame {
         let axis = speed_ticks(self.highest(), self.unit);
-        let under = self.pen.size * 1.6;
-        // The numbers get their own strip, so they never cover the data.
-        let longest = axis.ticks.iter().map(|tick| tick.label.len()).max();
-        let side = self.pen.size * (longest.unwrap_or(0) as f32 * 0.6) + px(6.);
+        // One line of words above, and nothing beside it: it is small, and the chunks need the room.
+        let above = self.pen.size * 1.7;
         let plot = Bounds::new(
-            point(bounds.left() + side, bounds.top()),
+            point(bounds.left(), bounds.top() + above),
             size(
-                (bounds.size.width - side).max(px(1.)),
-                (bounds.size.height - under).max(px(1.)),
+                bounds.size.width.max(px(1.)),
+                (bounds.size.height - above).max(px(1.)),
             ),
         );
         let pointer = Some(window.mouse_position()).filter(|at| plot.contains(at));
@@ -410,37 +369,30 @@ impl Element for SpeedChart {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut (),
         frame: &mut ChartFrame,
         window: &mut Window,
         cx: &mut App,
     ) {
         let plot = frame.plot;
-        let rule = |y: Pixels| Bounds::new(point(plot.left(), y), size(plot.size.width, px(1.)));
-        let level = |value: f64| plot.bottom() - plot.size.height * (value / frame.axis.top) as f32;
-        for tick in &frame.axis.ticks {
-            window.paint_quad(fill(rule(level(tick.value)), self.inks.line.opacity(0.7)));
-        }
         self.paint_series(frame, window);
-        window.paint_quad(fill(rule(plot.bottom()), self.inks.line));
-        for tick in &frame.axis.ticks {
-            let y = level(tick.value).max(plot.top() + self.pen.size * 0.4);
-            let at = point(plot.left() - px(8.), y - self.pen.size * 0.65);
-            let label = tick.label.clone();
-            let soft = self.inks.soft;
-            self.pen
-                .write(label, soft, at, TextAlign::Right, window, cx);
-        }
-        let under = plot.bottom() + px(4.);
-        for (part, text, align) in [
-            (0.0, self.ends.before(SLOTS), TextAlign::Left),
-            (1.0, self.ends.at().into(), TextAlign::Right),
-        ] {
-            let at = point(plot.left() + plot.size.width * part, under);
-            self.pen.write(text, self.inks.soft, at, align, window, cx);
-        }
-        self.paint_pointer(frame, window, cx);
+        let floor = Bounds::new(
+            point(plot.left(), plot.bottom() - px(1.)),
+            size(plot.size.width, px(1.)),
+        );
+        window.paint_quad(fill(floor, self.inks.line));
+        let words = self
+            .paint_pointer(frame, window)
+            .unwrap_or_else(|| self.ends.title().into());
+        self.pen.write(
+            words,
+            self.inks.soft,
+            bounds.origin,
+            TextAlign::Left,
+            window,
+            cx,
+        );
     }
 }
 
@@ -460,8 +412,11 @@ pub struct Cell {
     pub size: u64,
 }
 
-/// The most cells that are drawn. More would be smaller than anyone can see.
-pub const MOST_CELLS: usize = 1_600;
+/// The most cells that are drawn. More would be too small to tell apart at a glance.
+pub const MOST_CELLS: usize = 600;
+
+/// The largest a cell gets, in pixels, however few there are.
+const LARGEST_CELL: f32 = 32.;
 
 /// Makes the cells. The networks are in the order that decides a tie.
 pub fn cells<S: UnitStatus>(blocks: &[Block<S>], order: &[NetworkId]) -> Vec<Cell> {
@@ -595,7 +550,7 @@ impl Element for BlockGrid {
         let words = self.pen.size * 1.6;
         let tall = (bounds.size.height - words).max(px(1.));
         let (width, height) = (bounds.size.width.as_f32(), tall.as_f32());
-        let pitch = fit(self.cells.len(), width, height, 22.);
+        let pitch = fit(self.cells.len(), width, height, LARGEST_CELL);
         let across = (width / pitch).floor().max(1.0) as usize;
         GridFrame {
             across,
@@ -620,7 +575,8 @@ impl Element for BlockGrid {
         // Whole screen pixels, so that every gap is as wide as the next.
         let scale = window.scale_factor();
         let snap = |at: Pixels| px((at.as_f32() * scale).round() / scale);
-        let gap = px(scale.round().max(1.) / scale);
+        let gap = if frame.down >= px(9.) { 2. } else { 1. };
+        let gap = px((gap * scale).round().max(1.) / scale);
         let radius = self.radius;
         let paint = |window: &mut Window, area: Bounds<Pixels>, colour: Hsla| {
             let none = transparent_black();
@@ -677,7 +633,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_chart_and_its_axis_end_at_the_same_time() {
+    fn a_chart_says_when_it_ends() {
         assert_eq!(Ends::Now.title(), "Speed, last 60 seconds");
         for (ends, words) in [
             (Ends::Pause, "before the pause"),
@@ -723,13 +679,10 @@ mod tests {
         let series = [line("A", vec![1024.0; 10]), line("B", vec![2048.0; 10])];
         let read = |along| readout(&series, Ends::Now, SpeedUnit::Bytes, along);
         assert_eq!(read(0.5), None);
-        assert_eq!(
-            read(1.0).unwrap(),
-            ["Now", "A 1.0 KB/s", "B 2.0 KB/s", "Total 3.0 KB/s"]
-        );
-        assert_eq!(read(0.95).unwrap()[0], "3s ago");
-        let paused = readout(&series[..1], Ends::Pause, SpeedUnit::Bytes, 1.0).unwrap();
-        assert_eq!(paused, ["Pause", "A 1.0 KB/s"]);
+        assert_eq!(read(1.0).unwrap(), "Now · 3.0 KB/s");
+        assert_eq!(read(0.95).unwrap(), "3s ago · 3.0 KB/s");
+        let paused = readout(&series[..1], Ends::Pause, SpeedUnit::Bytes, 1.0);
+        assert_eq!(paused.unwrap(), "Pause · 1.0 KB/s");
     }
 
     fn blocks(count: u64) -> Vec<FileBlock> {
@@ -784,16 +737,16 @@ mod tests {
     #[test]
     fn all_cells_fit_their_box() {
         for (count, width, height) in [
-            (1_536, 320., 150.),
-            (1_600, 1200., 40.),
-            (1_600, 280., 60.),
+            (MOST_CELLS, 320., 150.),
+            (MOST_CELLS, 1200., 40.),
+            (MOST_CELLS, 280., 60.),
             (3, 900., 90.),
         ] {
-            let pitch = fit(count, width, height, 22.);
+            let pitch = fit(count, width, height, LARGEST_CELL);
             let across = (width / pitch).floor() as usize;
             let rows = count.div_ceil(across);
             assert!(rows as f32 * pitch <= height + 0.01, "{count} {width}");
-            assert!(pitch > 2.0 && pitch <= 22.);
+            assert!(pitch > 4.0 && pitch <= LARGEST_CELL);
         }
     }
 }

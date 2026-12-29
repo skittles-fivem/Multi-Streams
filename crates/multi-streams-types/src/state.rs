@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::{NonZeroU8, NonZeroU64};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::error::{Error, ErrorKind};
@@ -1793,8 +1793,14 @@ pub struct Settings {
     pub slow_mode: bool,
     pub slow_mode_speed: NonZeroU64,
     pub speed_unit: SpeedUnit,
-    /// The browser extension has been in touch at least once.
+    /// The browser extension has been in touch at least once. From then on closing the window leaves
+    /// the app in the tray, where the extension can still reach it.
     pub browser_extension_used: bool,
+    /// Downloads handed over by the browser start right away, rather than wait for a look at them.
+    pub start_from_browser: bool,
+    /// The file they were in was damaged, so proxies and limits may be missing, and the user hasn't
+    /// said since that these will do. Until then nothing from the browser starts by itself.
+    pub were_lost: bool,
 }
 
 /// 2 MB/s.
@@ -1816,6 +1822,8 @@ impl Default for Settings {
             slow_mode_speed: DEFAULT_SLOW_MODE_SPEED,
             speed_unit: SpeedUnit::default(),
             browser_extension_used: false,
+            start_from_browser: true,
+            were_lost: false,
         }
     }
 }
@@ -1828,6 +1836,12 @@ impl Settings {
         } else {
             self.speed_limit
         }
+    }
+
+    /// Where a new download goes unless another folder is picked for it. `downloads` is the system's.
+    pub fn folder_for_new<'a>(&'a self, downloads: &'a Path) -> &'a Path {
+        let own = self.default_destination_dir.as_deref();
+        own.or(self.destination_dir.as_deref()).unwrap_or(downloads)
     }
 }
 

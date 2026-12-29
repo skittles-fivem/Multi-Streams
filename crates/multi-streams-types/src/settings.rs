@@ -32,6 +32,8 @@ pub struct SettingsPatch {
     pub slow_mode_speed: Option<NonZeroU64>,
     pub speed_unit: Option<SpeedUnit>,
     pub browser_extension_used: Option<bool>,
+    pub start_from_browser: Option<bool>,
+    pub were_lost: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

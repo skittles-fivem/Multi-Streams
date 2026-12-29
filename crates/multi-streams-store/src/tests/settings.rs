@@ -546,6 +546,8 @@ fn full() -> (Settings, SettingsPatch) {
         slow_mode_speed: amount(6).unwrap(),
         speed_unit: SpeedUnit::Bits,
         browser_extension_used: true,
+        start_from_browser: false,
+        were_lost: true,
     };
     let from = settings.clone();
     let patch = SettingsPatch {
@@ -563,6 +565,8 @@ fn full() -> (Settings, SettingsPatch) {
         slow_mode_speed: Some(from.slow_mode_speed),
         speed_unit: Some(from.speed_unit),
         browser_extension_used: Some(from.browser_extension_used),
+        start_from_browser: Some(from.start_from_browser),
+        were_lost: Some(from.were_lost),
     };
     (settings, patch)
 }
@@ -580,6 +584,23 @@ fn every_setting_comes_back_and_an_empty_patch_changes_none() {
     );
     assert_eq!(folder.store().settings.load().value, settings);
     assert_eq!(folder.names(), [FILE]);
+}
+
+#[test]
+fn settings_from_before_the_extension_start_its_downloads_right_away() {
+    let folder = Folder::new();
+    folder.write(FILE, r#"{ "welcomeDone": true }"#);
+    let settings = folder.store().settings.load().value;
+    assert!(settings.welcome_done && settings.start_from_browser);
+    assert!(!settings.browser_extension_used);
+    let switch = |on| SettingsPatch {
+        start_from_browser: Some(on),
+        ..Default::default()
+    };
+    folder.store().settings.save(switch(false)).unwrap();
+    assert!(!folder.store().settings.load().value.start_from_browser);
+    folder.store().settings.save(switch(true)).unwrap();
+    assert!(folder.store().settings.load().value.start_from_browser);
 }
 
 #[test]
@@ -628,6 +649,8 @@ fn a_bad_value_loses_only_itself() {
                 "slowModeSpeed" => found.slow_mode_speed = settings.slow_mode_speed,
                 "speedUnit" => found.speed_unit = settings.speed_unit,
                 "browserExtensionUsed" => found.browser_extension_used = true,
+                "startFromBrowser" => found.start_from_browser = false,
+                "settingsWereLost" => found.were_lost = true,
                 other => panic!("{other} isn't tested"),
             }
             assert_eq!(found, settings, "{key} = {odd}");

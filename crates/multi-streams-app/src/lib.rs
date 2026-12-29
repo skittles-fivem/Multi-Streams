@@ -6,6 +6,7 @@ pub mod charts;
 pub mod desk;
 pub mod details;
 pub mod dialogs;
+pub mod extension;
 pub mod item;
 pub mod list;
 pub mod listing;

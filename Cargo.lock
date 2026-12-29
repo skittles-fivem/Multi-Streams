@@ -4475,10 +4475,11 @@ dependencies = [
 
 [[package]]
 name = "multi-streams-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpui",
  "gpui-kit",
+ "multi-streams-bridge",
  "multi-streams-engine",
  "multi-streams-store",
  "multi-streams-testkit",
@@ -4489,10 +4490,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "multi-streams-bridge"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "getrandom 0.2.17",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "multi-streams-store",
+ "multi-streams-types",
+ "serde_json",
+ "sha2 0.10.9",
+ "socket2",
+ "tokio",
+]
+
+[[package]]
 name = "multi-streams-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.2.17",
+ "multi-streams-bridge",
  "multi-streams-fsio",
  "multi-streams-ftp",
  "multi-streams-http",
@@ -4501,6 +4521,7 @@ dependencies = [
  "multi-streams-testkit",
  "multi-streams-transfer",
  "multi-streams-types",
+ "serde_json",
  "sha2 0.10.9",
  "tokio",
  "url",
@@ -4508,7 +4529,7 @@ dependencies = [
 
 [[package]]
 name = "multi-streams-fsio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "multi-streams-testkit",
  "multi-streams-types",
@@ -4517,7 +4538,7 @@ dependencies = [
 
 [[package]]
 name = "multi-streams-ftp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "multi-streams-fsio",
@@ -4531,7 +4552,7 @@ dependencies = [
 
 [[package]]
 name = "multi-streams-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4553,7 +4574,7 @@ dependencies = [
 
 [[package]]
 name = "multi-streams-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "multi-streams-testkit",
@@ -4567,7 +4588,7 @@ dependencies = [
 
 [[package]]
 name = "multi-streams-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "multi-streams-testkit",
@@ -4578,14 +4599,14 @@ dependencies = [
 
 [[package]]
 name = "multi-streams-testkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "multi-streams-transfer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "multi-streams-fsio",
@@ -4598,14 +4619,14 @@ dependencies = [
 
 [[package]]
 name = "multi-streams-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "multi-streams-testkit",
 ]
 
 [[package]]
 name = "multi-streams-windows"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "multi-streams-testkit",
  "multi-streams-types",

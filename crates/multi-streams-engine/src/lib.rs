@@ -12,6 +12,7 @@ compile_error!(
 );
 
 mod actor;
+mod bridge;
 mod browser;
 mod core;
 mod hub;
@@ -39,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use multi_streams_bridge::BridgeTimings;
 use multi_streams_ftp::FtpEngine;
 use multi_streams_http::{HttpEngine, HttpTimings};
 use multi_streams_net::{
@@ -74,6 +76,8 @@ pub struct EngineParts {
     pub can_pin: bool,
     pub http: HttpMaker,
     pub ftp: FtpMaker,
+    /// Where the browser's extension can reach it: the first of them that is free. None: nowhere.
+    pub browser_ports: Vec<u16>,
     pub timings: EngineTimings,
 }
 
@@ -102,6 +106,7 @@ pub struct EngineTimings {
     pub look: Duration,
     pub http: HttpTimings,
     pub uploads: UploadTimings,
+    pub browser: BridgeTimings,
 }
 
 impl Default for EngineTimings {
@@ -114,6 +119,7 @@ impl Default for EngineTimings {
             look: Duration::from_secs(1),
             http: HttpTimings::default(),
             uploads: UploadTimings::default(),
+            browser: BridgeTimings::default(),
         }
     }
 }
@@ -142,6 +148,7 @@ impl EngineParts {
             proxies,
             http: Arc::new(|services| Arc::new(HttpEngine::new(services))),
             ftp: Arc::new(|services| Arc::new(FtpEngine::new(services))),
+            browser_ports: multi_streams_bridge::PORTS.to_vec(),
             timings: EngineTimings::default(),
         })
     }

@@ -1,10 +1,12 @@
 //! Links that run out, and links the user puts in place of others.
 
+use std::sync::Arc;
+
 use multi_streams_http::{NewLink, SameFile};
-use multi_streams_types::state::{FileValidators, Streams};
+use multi_streams_types::state::{BrowserContext, FileValidators, Streams};
 
 use crate::origin::{Fault, Origin, content};
-use crate::rig::{MIB, Rig, Setup, ms};
+use crate::rig::{MIB, Rig, Setup, Tap, ms};
 
 fn link(url: String) -> NewLink {
     NewLink {
@@ -260,4 +262,25 @@ fn all_streams_wait_for_one_answer_about_their_link() {
     rig.call(|transfer, cx| transfer.link_refreshed(&old, Some(fresh), cx));
     rig.finish(&origin.file().content);
     assert_eq!(rig.retries(), 0);
+}
+
+#[test]
+fn a_browsers_download_isnt_sent_into_the_own_network_after_its_check_either() {
+    let router = Origin::new(300_000);
+    let site = Origin::new(300_000);
+    let to = router.url("/apply?dns=evil");
+    site.rule(move |_| Fault::Redirect(to.clone()));
+    let tap = Arc::new(Tap::default());
+    tap.inner
+        .seem("site.test", "203.0.113.9:80".parse().unwrap());
+    let setup = Setup {
+        url: Some(format!("http://site.test:{}/x", site.address().port())),
+        browser: Some(BrowserContext::default()),
+        ..streams(2)
+    };
+    let mut rig = Rig::over(&site, setup, tap);
+    rig.start();
+    let (error, _) = rig.fails();
+    assert!(error.user_text().contains("own network"), "{error:?}");
+    assert!(router.log().is_empty());
 }

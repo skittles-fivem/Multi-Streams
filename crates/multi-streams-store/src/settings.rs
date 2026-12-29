@@ -199,6 +199,8 @@ impl SettingsStore {
             &mut settings.browser_extension_used,
             patch.browser_extension_used,
         );
+        set(&mut settings.start_from_browser, patch.start_from_browser);
+        set(&mut settings.were_lost, patch.were_lost);
         // Cleaned by the same rules as what is read from the file.
         let mut old_passwords = std::mem::take(&mut saved.passwords);
         *saved = Saved::read(Some(&saved.write()?));
@@ -400,6 +402,8 @@ impl Saved {
             settings.speed_unit = unit;
         }
         settings.browser_extension_used = object.flag("browserExtensionUsed") == Some(true);
+        settings.start_from_browser = object.flag("startFromBrowser") != Some(false);
+        settings.were_lost = object.flag("settingsWereLost") == Some(true);
 
         for (id, value) in object.object("networkPreferences").into_iter().flatten() {
             let Some(value) = value.as_object() else {
@@ -457,6 +461,11 @@ impl Saved {
             put(out, "speedUnit", Some(unit_name(settings.speed_unit)));
         }
         put_true(out, "browserExtensionUsed", settings.browser_extension_used);
+        if with_defaults || settings.start_from_browser != defaults.start_from_browser {
+            let starts = settings.start_from_browser;
+            put(out, "startFromBrowser", Some(starts));
+        }
+        put_true(out, "settingsWereLost", settings.were_lost);
         let preferences: Object = settings
             .network_preferences
             .iter()

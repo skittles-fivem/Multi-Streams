@@ -1,0 +1,125 @@
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#f1f4f5, #1a1d20);
+  --surface: light-dark(#ffffff, #22262a);
+  --line: light-dark(#dfe4e6, #363c42);
+  --ink: light-dark(#1b2326, #e9edef);
+  --soft: light-dark(#566269, #a7b0b6);
+  --accent: light-dark(#0b7a66, #3cb898);
+  --on-accent: light-dark(#ffffff, #06231b);
+  --warn: light-dark(#855300, #e0b04a);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--ink);
+  font: 14px/1.45 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+}
+
+h1,
+h2,
+p,
+ul {
+  margin: 0;
+  padding: 0;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+}
+
+.row + .row {
+  border-top: 1px solid var(--line);
+}
+
+.row > .text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.text strong {
+  display: block;
+  font-weight: 600;
+}
+
+.soft {
+  color: var(--soft);
+  font-size: 12.5px;
+}
+
+.warn {
+  color: var(--warn);
+}
+
+.state::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--soft);
+}
+
+.state.on::before {
+  background: var(--accent);
+}
+
+input[type="checkbox"] {
+  appearance: none;
+  flex: none;
+  width: 38px;
+  height: 20px;
+  margin: 0;
+  border: 1px solid var(--soft);
+  border-radius: 10px;
+  background: radial-gradient(circle 6px at 10px 50%, var(--soft) 95%, transparent);
+}
+
+input[type="checkbox"]:checked {
+  border-color: var(--accent);
+  background: radial-gradient(circle 6px at 26px 50%, var(--on-accent) 95%, var(--accent));
+}
+
+input[type="checkbox"]:disabled {
+  opacity: 0.45;
+}
+
+input[type="text"],
+input[type="number"],
+button {
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--page);
+  color: inherit;
+  font: inherit;
+}
+
+button:hover {
+  border-color: var(--soft);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

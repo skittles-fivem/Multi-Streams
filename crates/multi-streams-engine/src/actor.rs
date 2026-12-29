@@ -13,22 +13,25 @@ use std::time::Duration;
 use multi_streams_ftp::FtpServices;
 use multi_streams_http::HttpServices;
 use multi_streams_net::{ByteLimits, Limits, Monitor};
-use multi_streams_store::{Loaded, Store};
+use multi_streams_store::{Loaded, Notice, Store};
 use multi_streams_types::engine::{
     Command, EngineApi, EngineHandle, EventStream, Reply, ServersCommand, Snapshot, engine_is_gone,
 };
 use multi_streams_types::error::Error;
 use multi_streams_types::future::BoxFuture;
 use multi_streams_types::ids::DownloadId;
-use multi_streams_types::state::DownloadStatus;
+use multi_streams_types::settings::SettingsPatch;
+use multi_streams_types::state::{DownloadStatus, Settings};
 use multi_streams_types::transfer::{EventSink, RunId, WorkerEvent, WorkerMessage};
 use tokio::runtime;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::LocalSet;
 
 use crate::EngineParts;
+use crate::bridge::Asked;
 use crate::core::{Core, Runtime, no_such_download};
 use crate::hub::{Hub, listen};
+use crate::relink::NewSource;
 use crate::restore::{Restored, Seed, drop_shared, restore, restore_upload};
 use crate::servers::server_views;
 use crate::settings::view;
@@ -67,14 +70,23 @@ async fn several<W: Future<Output = ()>>(most: usize, works: impl Iterator<Item 
 /// everything that matters.
 const LAST_WAIT: Duration = Duration::from_millis(500);
 
-const WITHOUT_SETTINGS: &str = "Your proxies, speed and data limits, hidden networks and schedule are not in force. Set them again before you resume your downloads, which stay paused until then.";
+const WITHOUT_SETTINGS: &str = "Your proxies, speed and data limits, hidden networks and schedule are not in force. Set them again before you resume your downloads, which stay paused until then. Downloads from the browser wait for you until you press Save in Settings or close this notice.";
+const STILL_WITHOUT: &str = "Multi Streams still lacks the settings it lost: your proxies, speed and data limits, hidden networks and schedule. Downloads from the browser wait for you until you press Save in Settings or close this notice.";
 
-type Answer = oneshot::Sender<Result<Reply, Error>>;
+fn were_lost(were_lost: bool) -> SettingsPatch {
+    SettingsPatch {
+        were_lost: Some(were_lost),
+        ..SettingsPatch::default()
+    }
+}
 
-enum Message {
+pub(crate) type Answer = oneshot::Sender<Result<Reply, Error>>;
+
+pub(crate) enum Message {
     Command(Box<Command>, Answer),
     Worker(WorkerEvent),
     Reconcile(DownloadId, RunId),
+    Browser(Asked),
     Shutdown,
 }
 
@@ -175,6 +187,7 @@ fn run(
     let monitor = Monitor::start(parts.networks.clone(), workers.handle(), look);
     let (events, worker_events) = mpsc::unbounded_channel();
     let sink = Arc::new(Sink(events.clone()));
+    let from_browser = events.clone();
     let ask_reconcile = Box::new(move |id, run| {
         let _ = events.send(Message::Reconcile(id, run));
     });
@@ -191,7 +204,10 @@ fn run(
         ask_reconcile,
     ));
     let tasks = LocalSet::new();
-    tasks.block_on(&own, serve(core.clone(), received, worker_events));
+    tasks.block_on(
+        &own,
+        serve(core.clone(), received, worker_events, from_browser),
+    );
     // The tasks hold the engine, and it the store: all of it goes before the end is told, so that
     // the next copy of the app can have the folder.
     drop(tasks);
@@ -204,6 +220,7 @@ async fn serve(
     core: Rc<Core>,
     mut commands: mpsc::UnboundedReceiver<Message>,
     mut events: mpsc::UnboundedReceiver<Message>,
+    from_browser: mpsc::UnboundedSender<Message>,
 ) {
     let loading = core.clone();
     let loaded = Rc::new(Cell::new(false));
@@ -215,6 +232,9 @@ async fn serve(
         is_loaded.set(true);
         is_done.notify_one();
     });
+    // Before all is loaded, so that a browser that has just started the app finds it. What it wants
+    // waits in line.
+    core.spawn(core.clone().listen_for_browser(from_browser));
     // Quitting while it loads waits for that: it is a moment, and then there is nothing to save.
     while !loaded.get() && !core.state().is_broken {
         tokio::select! {
@@ -276,32 +296,50 @@ impl Core {
         let read = self.disk(move || {
             let usage = store.usage.load(clock.wall(), &*zone);
             let _ = store.settings.seal_clear_passwords();
-            let (settings, history) = (store.settings.load(), store.history.list());
-            Ok((usage, settings, history, store.servers.load()))
+            let (mut settings, history) = (store.settings.load(), store.history.list());
+            if let Some(notice) = &settings.notice {
+                settings.value.were_lost = true;
+                if matches!(notice, Notice::SetAside { .. }) {
+                    // At the next launch there is no damaged file any more that would say so.
+                    let _ = store.settings.save(were_lost(true));
+                }
+            }
+            let (servers, waiting) = (store.servers.load(), store.waiting.load());
+            Ok((usage, settings, history, servers, waiting))
         });
         let mut has_settings = false;
         let mut settings = None;
         let mut history = Vec::new();
+        let mut waiting = Vec::new();
         match read.await {
-            Ok((usage, loaded, list, servers)) => {
+            Ok((usage, loaded, list, servers, links)) => {
                 self.state().servers = self.take(servers);
                 has_settings = loaded.notice.is_none();
                 self.state().usage = Some(self.take(usage));
                 if let Some(notice) = &loaded.notice {
                     self.log(notice.to_string());
-                    self.notice(format!("{notice}. {WITHOUT_SETTINGS}"));
+                    let shown = self.notice(format!("{notice}. {WITHOUT_SETTINGS}"));
+                    self.state().lost_notice = Some(shown);
+                } else if loaded.value.were_lost {
+                    let shown = self.notice(STILL_WITHOUT);
+                    self.state().lost_notice = Some(shown);
                 }
                 settings = Some(loaded.value);
                 history = self.take(list);
+                waiting = self.take(links);
             }
             Err(error) => {
                 self.log(format!("Nothing saved could be read: {error}"));
-                self.notice(format!(
+                let shown = self.notice(format!(
                     "Multi Streams couldn’t read its settings and history. {WITHOUT_SETTINGS}"
                 ));
+                self.state().lost_notice = Some(shown);
             }
         }
-        let settings = settings.unwrap_or_default();
+        let settings = settings.unwrap_or_else(|| Settings {
+            were_lost: true,
+            ..Settings::default()
+        });
         for mut runtime in found {
             let id = runtime.download.id();
             let info = &mut runtime.download.info;
@@ -318,6 +356,7 @@ impl Core {
             }
             self.state().downloads.insert(id, runtime);
         }
+        self.restore_links(waiting);
         // The first look, so that the networks' settings are where they belong before anything
         // connects.
         let preferences = settings.network_preferences.iter();
@@ -343,7 +382,8 @@ impl Core {
                     .map(|usage| shown(usage, preferences))
                     .unwrap_or_default(),
                 servers: server_views(&state.servers),
-                links: Vec::new(),
+                links: state.shown_links(),
+                browser: state.browser_access,
                 notices: state.notices.clone(),
             }
         });
@@ -465,6 +505,7 @@ impl Core {
                 self.command(*command, answer);
             }
             Message::Worker(event) => self.worker_event(event),
+            Message::Browser(asked) => self.browser_asks(asked),
             Message::Reconcile(id, run) => {
                 let is_live = |rt: &mut crate::core::Runtime| {
                     rt.is_running() && rt.run.as_ref().is_some_and(|live| live.id == run)
@@ -506,13 +547,22 @@ impl Core {
             Command::SetNetwork { id, network, on } => {
                 self.set_network(id, &network, on).map(|()| Reply::Done)
             }
-            Command::ResumeFromLink { .. } => Err(self.resume_from_link()),
             Command::DismissLink(id) => {
-                self.drop_link(id);
-                Ok(Reply::Done)
+                return self.answer(answer, true, async move {
+                    core.drop_link(id).await;
+                    Ok(Reply::Done)
+                });
             }
             Command::DismissNotice(id) => {
                 self.dismiss_notice(id);
+                if self.state().lost_notice == Some(id) && self.state().settings.were_lost {
+                    // The user knows, and leaves them as they are.
+                    let patch = were_lost(false);
+                    return self.answer(answer, true, async move {
+                        core.update_settings(patch).await?;
+                        Ok(Reply::Done)
+                    });
+                }
                 Ok(Reply::Done)
             }
             // Quitting drops these where they are: nothing is lost with them.
@@ -555,8 +605,15 @@ impl Core {
                     Ok(Reply::Probed(Box::new(probed)))
                 });
             }
+            Command::ResumeFromLink { link, id } => {
+                return self.answer(answer, false, async move {
+                    let resumed = core.resume_from_link(link, id).await;
+                    resumed.map(|()| Reply::Done)
+                });
+            }
             Command::Relink { id, link, force } => {
                 return self.answer(answer, false, async move {
+                    let link = NewSource::Link(link);
                     core.relink(id, link, force).await.map(|()| Reply::Done)
                 });
             }
@@ -717,6 +774,7 @@ impl Core {
     /// Stops every download and saves it, so that the next launch goes on from here. What the
     /// schedule started goes back in line; the rest comes back paused.
     async fn suspend(self: &Rc<Self>) {
+        self.leave_browser().await;
         self.state().is_suspending = true;
         self.quitting.send_replace(true);
         let all: Vec<_> = {

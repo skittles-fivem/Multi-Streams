@@ -14,6 +14,7 @@ const LAYERS: &[&[&str]] = &[
     &["multi-streams-windows"],
     &["multi-streams-engine"],
     &[
+        "multi-streams-bridge",
         "multi-streams-http",
         "multi-streams-torrent",
         "multi-streams-usenet",
@@ -29,8 +30,15 @@ const LAYERS: &[&[&str]] = &[
 ];
 
 /// Crates that may use fewer than their line allows. The engine and multi-streams-windows don't know each
-/// other: a trait is between them.
-const ONLY: &[(&str, &[&str])] = &[("multi-streams-windows", &["multi-streams-types"])];
+/// other: a trait is between them. The bridge talks to the browser, and has no business with what
+/// downloads or with the network.
+const ONLY: &[(&str, &[&str])] = &[
+    ("multi-streams-windows", &["multi-streams-types"]),
+    (
+        "multi-streams-bridge",
+        &["multi-streams-store", "multi-streams-types"],
+    ),
+];
 
 #[derive(Debug)]
 struct Dependency {
@@ -151,6 +159,14 @@ fn a_dependency_that_is_not_downwards_is_refused() {
         ));
         assert!(!allowed(
             "multi-streams-windows",
+            "multi-streams-engine",
+            dev
+        ));
+        assert!(allowed("multi-streams-engine", "multi-streams-bridge", dev));
+        assert!(allowed("multi-streams-bridge", "multi-streams-store", dev));
+        assert!(!allowed("multi-streams-bridge", "multi-streams-net", dev));
+        assert!(!allowed(
+            "multi-streams-bridge",
             "multi-streams-engine",
             dev
         ));

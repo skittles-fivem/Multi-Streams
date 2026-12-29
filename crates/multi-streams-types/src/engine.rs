@@ -46,7 +46,7 @@ pub enum Command {
     Start {
         request: Box<StartRequest>,
         /// The waiting link it came from, whose sign-in it gets, and which is let go of once the
-        /// download has started.
+        /// download has started. Refused if that link isn't there any more.
         link: Option<LinkId>,
     },
     /// Answered at once; the download shows as paused at once too. Nothing to do unless it is
@@ -115,7 +115,8 @@ pub enum Command {
     /// at if it is a link the app takes from there, and is ignored if not: never started by itself.
     /// Answered by [`Reply::Offered`].
     OfferLink(OfferedLink),
-    /// Gives a failed download this waiting link, and resumes it.
+    /// Gives a failed download this waiting link, and resumes it. The link isn't looked at again, but
+    /// its bytes are compared with those on the disk. If that fails the link stays.
     ResumeFromLink {
         link: LinkId,
         id: DownloadId,
@@ -272,6 +273,20 @@ pub struct Snapshot {
     pub notices: Vec<Notice>,
     /// The saved servers, by name.
     pub servers: Vec<ServerView>,
+    pub browser: BrowserAccess,
+}
+
+/// Whether the browser extension can reach the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowserAccess {
+    /// Not yet, or not any more.
+    #[default]
+    Closed,
+    Open {
+        port: u16,
+    },
+    /// Other programs have all the ports it could be reached at. The engine keeps trying.
+    PortsTaken,
 }
 
 /// This computer's networks, without the hidden ones: their names are in the settings.
@@ -300,10 +315,17 @@ impl Default for NetworkList {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LinkId(pub u64);
 
-#[derive(Clone, PartialEq, Eq)]
+/// One from the browser that could start by itself never shows here. So the window comes forward for
+/// each new one.
+#[derive(Clone, PartialEq)]
 pub struct PendingLink {
     pub id: LinkId,
     pub url: String,
+    /// What the look at it found, for one from the browser. Don't look again: some links work only
+    /// once, and the window doesn't have the sign-in.
+    pub probe: Option<Probe>,
+    /// Why it couldn't start by itself, if it was to.
+    pub problem: Option<Error>,
     /// The browser it came from.
     pub from_browser: Option<String>,
     /// Whose sign-in came with it. The sign-in itself stays in the engine.
@@ -318,6 +340,7 @@ impl fmt::Debug for PendingLink {
         f.debug_struct("PendingLink")
             .field("id", &self.id)
             .field("from_browser", &self.from_browser)
+            .field("problem", &self.problem)
             .finish_non_exhaustive()
     }
 }
@@ -353,6 +376,7 @@ pub enum Change {
     Links(Vec<PendingLink>),
     Notices(Vec<Notice>),
     Servers(Vec<ServerView>),
+    Browser(BrowserAccess),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -408,6 +432,11 @@ impl Snapshot {
         self.downloads.iter().find(|download| download.id() == id)
     }
 
+    /// Whether closing the window should leave the app in the tray, for the browser to reach it.
+    pub fn stays_for_browser(&self) -> bool {
+        self.browser != BrowserAccess::Closed && self.settings.settings.browser_extension_used
+    }
+
     /// False if something before it is missing, and then nothing has changed.
     fn take(&mut self, change: Change) -> bool {
         match change {
@@ -426,6 +455,7 @@ impl Snapshot {
             Change::Links(links) => self.links = links,
             Change::Notices(notices) => self.notices = notices,
             Change::Servers(servers) => self.servers = servers,
+            Change::Browser(browser) => self.browser = browser,
         }
         true
     }
@@ -809,6 +839,8 @@ mod tests {
         let link = PendingLink {
             id: LinkId(1),
             url: secret,
+            probe: None,
+            problem: None,
             from_browser: None,
             signed_in_to: None,
             failed_match: None,

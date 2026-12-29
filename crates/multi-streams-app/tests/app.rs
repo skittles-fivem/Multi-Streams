@@ -11,23 +11,41 @@ use std::time::{Duration, Instant};
 
 use multi_streams_app::app::{Mailbox, Plan, run};
 use multi_streams_app::desk::Parts;
-use multi_streams_types::engine::{Command, EngineApi, EngineHandle, EventStream, Reply, Snapshot};
+use multi_streams_engine::EngineParts;
+use multi_streams_testkit::folder::TestFolder;
+use multi_streams_testkit::server::{Server, first_difference};
+use multi_streams_types::engine::{
+    BrowserAccess, Change, Command, EngineApi, EngineHandle, EventStream, LinkId, PendingLink,
+    Reply, Snapshot,
+};
 use multi_streams_types::error::Error;
 use multi_streams_types::fakes::{FakeShell, ManualClock, ShellCall};
 use multi_streams_types::future::BoxFuture;
 use multi_streams_types::schedule::TimeStyle;
 use multi_streams_types::shell::ShellEvent;
-use multi_streams_windows::{AppIdentity, STARTED_BY_WINDOWS, load_only_from_windows};
+use multi_streams_types::state::{DownloadUpdate, FileValidators, Probe, ProbeSource};
+use multi_streams_windows::{AppIdentity, LocalZone, STARTED_BY_WINDOWS, load_only_from_windows};
+use support::browser::Browser;
 use support::engine::Engine;
 use support::scene;
 use support::win::{Hwnd, own_window};
 
 /// Each with the least time it takes: a copy that ends sooner skipped something.
-const CASES: [(&str, fn(), Duration); 3] = [
+const CASES: [(&str, fn(), Duration); 5] = [
     (
         "closing_leaves_downloads_running_in_the_tray",
         in_the_tray,
         Duration::from_millis(1800),
+    ),
+    (
+        "a_browser_that_was_there_keeps_it_in_the_tray",
+        for_the_browser,
+        Duration::from_millis(1800),
+    ),
+    (
+        "the_browser_still_reaches_it_after_the_window_closed",
+        after_the_window,
+        Duration::from_millis(2000),
     ),
     (
         "closing_with_nothing_running_quits",
@@ -129,6 +147,20 @@ fn within(time: Duration, what: &str, mut holds: impl FnMut() -> bool) {
     }
 }
 
+/// Does this beside the app, which has to end soon after it.
+fn meanwhile(act: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        // A failure here must end the process, or it would run on.
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(act));
+        if done.is_err() {
+            std::process::exit(1);
+        }
+        std::thread::sleep(Duration::from_secs(6));
+        eprintln!("    it hasn't quit, 6 s after it should have");
+        std::process::exit(1);
+    });
+}
+
 fn start(
     state: Snapshot,
     endless: bool,
@@ -147,21 +179,23 @@ fn start(
         numbers: numbers.clone(),
         quitting: quitting.clone(),
     };
-    std::thread::spawn(move || {
-        // A failure here must end the process, or it would run on.
-        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| act(seen)));
-        if done.is_err() {
-            std::process::exit(1);
-        }
-        std::thread::sleep(Duration::from_secs(6));
-        eprintln!("    it hasn't quit, 6 s after it should have");
-        std::process::exit(1);
-    });
+    meanwhile(move || act(seen));
     let handle = if endless {
         EngineHandle::new(Endless(engine))
     } else {
         EngineHandle::new(engine)
     };
+    run_over(handle, shell, mailbox, numbers, quitting, arguments);
+}
+
+fn run_over(
+    handle: EngineHandle,
+    shell: Arc<FakeShell>,
+    mailbox: Mailbox,
+    numbers: Arc<Mutex<Vec<Option<isize>>>>,
+    quitting: Arc<AtomicUsize>,
+    arguments: &[&str],
+) {
     let name = format!("MultiStreams-AppTest-{}", std::process::id());
     run(Plan {
         parts: Parts {
@@ -173,6 +207,7 @@ fn start(
             downloads_folder: r"C:\Users\Someone\Downloads".into(),
             home: r"C:\Users\Someone".into(),
             registration: None,
+            extension_folder: r"C:\no such folder".into(),
             contrast: || None,
             version: "0.0.0-test".into(),
             probe_after: Duration::from_millis(100),
@@ -250,6 +285,108 @@ fn in_the_tray() {
         assert_eq!(toasts(&seen.shell), 0, "it says so every time");
         seen.mailbox.put(ShellEvent::TrayQuit);
     });
+}
+
+fn for_the_browser() {
+    let link = |id| PendingLink {
+        id: LinkId(id),
+        url: "https://files.test/a.zip".into(),
+        probe: Some(Probe {
+            requested_url: "https://files.test/a.zip".into(),
+            final_url: "https://files.test/a.zip".into(),
+            supports_ranges: true,
+            total_bytes: Some(5),
+            suggested_file_name: "a.zip".into(),
+            content_type: None,
+            validators: FileValidators::default(),
+            source: ProbeSource::Http,
+        }),
+        problem: None,
+        from_browser: Some("Chrome".into()),
+        signed_in_to: None,
+        failed_match: None,
+    };
+    let mut state = scene::snapshot();
+    state.downloads.clear();
+    state.browser = BrowserAccess::Open { port: 19388 };
+    state.settings.settings.browser_extension_used = true;
+    // From before the last quit.
+    state.links = vec![link(1)];
+    start(state, false, &[STARTED_BY_WINDOWS], move |seen| {
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(window().is_none(), "an old link opened a window");
+        // What starts by itself is a change of the list only.
+        let begun = scene::snapshot().downloads[0].clone();
+        let id = begun.id();
+        seen.engine
+            .fake
+            .change(Change::Download(Box::new(DownloadUpdate {
+                seq: 1,
+                total_blocks: begun.transfer.block_count(),
+                info: begun.info,
+                transfer: begun.transfer,
+            })));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(window().is_none(), "a download that began opened a window");
+        seen.engine.fake.change(Change::Removed(id));
+
+        seen.engine.links(vec![link(1), link(2)]);
+        until("a window for a link that needs the user", || {
+            window().is_some()
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        window().unwrap().ask_to_close();
+        until("the window closes", || window().is_none());
+        assert_eq!(toasts(&seen.shell), 0, "it says that something goes on");
+        // The same ones again are nothing new.
+        seen.engine.links(vec![link(2)]);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(window().is_none(), "a link opened a second window");
+        assert_eq!(seen.quitting.load(Ordering::SeqCst), 0);
+        seen.mailbox.put(ShellEvent::TrayQuit);
+    });
+}
+
+/// Over the real engine, with the window hidden.
+fn after_the_window() {
+    let size = 2 << 20;
+    let server = Server::start(0, size).unwrap();
+    let folder = TestFolder::new();
+    let out = folder.join("out");
+    let shell = Arc::new(FakeShell::default());
+    let browser = Browser::at_a_free_port();
+    let zone = Arc::new(LocalZone);
+    let parts = EngineParts::system(folder.join("data"), out.clone(), shell.clone(), zone);
+    let mut parts = parts.unwrap();
+    parts.browser_ports = vec![browser.port];
+    let engine = multi_streams_engine::Engine::start(parts).unwrap();
+    let mailbox = Mailbox::default();
+    let seen = mailbox.clone();
+    meanwhile(move || {
+        until("a window", || window().is_some());
+        until("the bridge", || browser.finds_the_app());
+        // That it was there is being saved.
+        std::thread::sleep(Duration::from_millis(500));
+        window().unwrap().ask_to_close();
+        until("the window closes", || window().is_none());
+        let hand_over = |seed, name| {
+            let token = browser.add(&server.url(seed, name)).unwrap();
+            assert!(browser.confirm(&token), "it isn't taken");
+        };
+        hand_over(4, "four.bin");
+        let file = out.join("four.bin");
+        until("the file", || file.exists());
+        assert_eq!(first_difference(&file, 4, size).unwrap(), None);
+        assert!(window().is_none(), "a window came for it");
+        // Now nothing can be saved where downloads go.
+        std::fs::remove_dir_all(&out).unwrap();
+        std::fs::write(&out, "in the way").unwrap();
+        hand_over(5, "five.bin");
+        until("a window with the reason", || window().is_some());
+        std::thread::sleep(Duration::from_millis(1500));
+        seen.put(ShellEvent::TrayQuit);
+    });
+    run_over(engine, shell, mailbox, Arc::default(), Arc::default(), &[]);
 }
 
 fn quits() {

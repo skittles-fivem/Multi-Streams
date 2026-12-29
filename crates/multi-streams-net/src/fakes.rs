@@ -123,6 +123,8 @@ pub struct Asked {
 pub struct FakeConnector {
     behaviour: Mutex<BTreeMap<NetworkId, Behaviour>>,
     leads: Mutex<BTreeMap<String, SocketAddr>>,
+    seems: Mutex<BTreeMap<String, SocketAddr>>,
+    hesitates: Mutex<Duration>,
     asked: Mutex<Vec<Asked>>,
     lines: Mutex<BTreeMap<Option<NetworkId>, Vec<Arc<Line>>>>,
 }
@@ -136,6 +138,16 @@ impl FakeConnector {
     /// Has a host lead to this server, whatever the port.
     pub fn lead(&self, host: &str, server: SocketAddr) {
         lock(&self.leads).insert(host.to_owned(), server);
+    }
+
+    /// Has connections to a host say that they lead to this address. They still go where they did.
+    pub fn seem(&self, host: &str, address: SocketAddr) {
+        lock(&self.seems).insert(host.to_owned(), address);
+    }
+
+    /// How long it takes from now on to find out which networks can reach a server.
+    pub fn hesitate(&self, time: Duration) {
+        *lock(&self.hesitates) = time;
     }
 
     /// Breaks every open connection of a network, as when its adapter goes.
@@ -214,6 +226,7 @@ impl Connector for FakeConnector {
             let local = inner
                 .local_addr()
                 .map_err(|error| NetError::connect(&error))?;
+            let seems = lock(&self.seems).get(request.host).copied();
             let line = Arc::new(Line::default());
             lock(&self.lines)
                 .entry(network.clone())
@@ -226,7 +239,7 @@ impl Connector for FakeConnector {
                 info: ConnInfo {
                     network,
                     local,
-                    remote,
+                    remote: seems.unwrap_or(remote),
                     through_proxy: false,
                     pinned: None,
                 },
@@ -253,7 +266,11 @@ impl Connector for FakeConnector {
             .cloned()
             .collect();
         let host = host.to_owned();
+        let hesitates = *lock(&self.hesitates);
         Box::pin(async move {
+            if !hesitates.is_zero() {
+                tokio::time::sleep(hesitates).await;
+            }
             if found.is_empty() {
                 Err(NetError::NoRoute { host })
             } else {

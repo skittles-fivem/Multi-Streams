@@ -1162,7 +1162,7 @@ impl Shell {
         let details = self.desk.read(cx).current_item().is_some().then(|| {
             card()
                 .flex_none()
-                .h(px(368.))
+                .h(px(404.))
                 .p(px(16.))
                 .child(self.details_across(look, window, cx))
         });

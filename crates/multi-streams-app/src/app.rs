@@ -15,7 +15,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, Entity, KeyBinding, QuitMode, TitlebarOptions, WindowBounds,
     WindowOptions, point, px, size,
 };
-use multi_streams_types::engine::Command;
+use multi_streams_types::engine::{Command, LinkId};
 use multi_streams_types::error::Error;
 use multi_streams_types::shell::{ShellEvent, Toast, ToastClick};
 use multi_streams_windows::{AppIdentity, OnShellEvent, STARTED_BY_WINDOWS, Tray};
@@ -131,6 +131,7 @@ fn start(plan: Plan, cx: &mut App) {
     Look::new(Design::default(), false).install(cx);
     let desk = cx.new(|cx| Desk::new(parts, cx));
     desk.update(cx, |desk, cx| desk.show_look(cx));
+    watch_links(&desk, mailbox.clone(), cx);
     let running = Rc::new(Running {
         desk,
         set_window: set_window.into(),
@@ -164,6 +165,30 @@ fn start(plan: Plan, cx: &mut App) {
             let event = mailbox.take().await;
             running.on(event, cx).await;
         }
+    })
+    .detach();
+}
+
+/// Brings the window for each new link of the browser's. They show in the state only if they need the
+/// user: those that start by themselves never do.
+fn watch_links(desk: &Entity<Desk>, mailbox: Mailbox, cx: &mut App) {
+    let mut newest: Option<LinkId> = None;
+    let mut is_first = true;
+    cx.observe(desk, move |desk, cx| {
+        let desk = desk.read(cx);
+        if !desk.is_ready() {
+            return;
+        }
+        let links = desk.state().links.iter();
+        let of_browser = links.filter(|link| link.probe.is_some());
+        let last = of_browser.map(|link| link.id).max();
+        // One from before the last quit waits until the window is opened.
+        if last > newest && !is_first {
+            // As from the tray, so that it takes its turn with whatever else opens the window.
+            mailbox.put(ShellEvent::TrayOpen);
+        }
+        newest = newest.max(last);
+        is_first = false;
     })
     .detach();
 }
@@ -280,13 +305,15 @@ impl Running {
         }
     }
 
-    /// Whether the window goes, and what that means: with downloads running the app stays behind in
-    /// the tray, else it ends.
+    /// Whether the window goes, and what that means: with downloads running, or a browser that wants
+    /// to reach it, the app stays behind in the tray, else it ends.
     fn may_close(self: &Rc<Self>, cx: &mut App) -> bool {
         let desk = self.desk.read(cx);
         let (downloads, uploads) = desk.at_work();
+        let is_working = downloads || uploads;
+        let stays = is_working || desk.state().stays_for_browser();
         let mut open = self.open.borrow_mut();
-        if !(downloads || uploads) || open.tray.is_none() {
+        if !stays || open.tray.is_none() {
             drop(open);
             self.quit(cx);
             // It stays until everything is saved, so that nothing seems lost.
@@ -294,7 +321,7 @@ impl Running {
         }
         open.window = None;
         open.number = None;
-        if !std::mem::replace(&mut open.has_told, true) {
+        if is_working && !std::mem::replace(&mut open.has_told, true) {
             let (title, what) = match (downloads, uploads) {
                 (true, true) => ("Multi Streams is still working", "Downloads and uploads"),
                 (false, true) => ("Multi Streams is still uploading", "Uploads"),
@@ -431,6 +458,29 @@ pub fn trial_folder(arguments: &[String]) -> Result<Option<PathBuf>, Error> {
     Ok(Some(folder))
 }
 
+/// Where the browser reaches a trial, such as a test's: `--browser-port=<number>`.
+const BROWSER_PORT: &str = "--browser-port=";
+
+/// The port a trial was told to use. Without one no browser reaches it, as it would take the
+/// downloads that are meant for the app itself.
+pub fn trial_port(arguments: &[String]) -> Result<Option<u16>, Error> {
+    let mut ports = arguments
+        .iter()
+        .filter_map(|argument| argument.strip_prefix(BROWSER_PORT));
+    let Some(port) = ports.next() else {
+        return Ok(None);
+    };
+    let is_trial = arguments
+        .iter()
+        .any(|argument| argument.starts_with(DATA_FOLDER));
+    match port.parse() {
+        Ok(port) if port > 0 && is_trial && ports.next().is_none() => Ok(Some(port)),
+        _ => Err(Error::other(format!(
+            "{BROWSER_PORT} needs one number from 1 to 65535, and {DATA_FOLDER} beside it."
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +499,25 @@ mod tests {
             assert!(of(&[wrong]).is_err(), "{wrong}");
         }
         assert!(of(&["--data-folder=C:\\a", "--data-folder=C:\\b"]).is_err());
+    }
+
+    #[test]
+    fn only_a_trial_is_told_where_the_browser_reaches_it() {
+        let of = |arguments: &[&str]| {
+            let arguments: Vec<_> = arguments.iter().map(|&a| a.to_owned()).collect();
+            trial_port(&arguments)
+        };
+        let folder = r"--data-folder=C:\trial";
+        assert_eq!(of(&[folder]), Ok(None));
+        assert_eq!(of(&[folder, "--browser-port=5000"]), Ok(Some(5000)));
+        assert!(of(&["--browser-port=5000"]).is_err());
+        for wrong in ["", "0", "65536", "-1", "x"] {
+            assert!(
+                of(&[folder, &format!("--browser-port={wrong}")]).is_err(),
+                "{wrong}"
+            );
+        }
+        assert!(of(&[folder, "--browser-port=1", "--browser-port=2"]).is_err());
     }
 
     #[test]

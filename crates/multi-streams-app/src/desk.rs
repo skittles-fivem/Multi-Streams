@@ -37,7 +37,7 @@ use crate::networks::Faces;
 /// What Windows can be told about the app. All of it is off until the user switches it on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Entry {
-    /// Opening `multistreams://` links, by which the browser extension starts the app.
+    /// Opening `multistreams://` links, which start the app.
     Links,
     /// Starting with Windows.
     Startup,
@@ -63,6 +63,8 @@ pub struct Parts {
     /// The user's own folder, shown as `~`.
     pub home: String,
     pub registration: Option<Arc<dyn Registration>>,
+    /// Where the browser's extension is put for the user.
+    pub extension_folder: PathBuf,
     /// The colours of Windows' high contrast mode, while that is on.
     pub contrast: fn() -> Option<Contrast>,
     pub version: String,
@@ -592,10 +594,8 @@ impl Desk {
     pub fn destination(&self) -> PathBuf {
         let settings = self.settings();
         settings
-            .default_destination_dir
-            .clone()
-            .or_else(|| settings.destination_dir.clone())
-            .unwrap_or_else(|| self.parts.downloads_folder.clone())
+            .folder_for_new(&self.parts.downloads_folder)
+            .to_owned()
     }
 
     pub fn has_running(&self) -> bool {
@@ -1037,6 +1037,8 @@ pub fn is_empty(patch: &SettingsPatch) -> bool {
         slow_mode_speed,
         speed_unit,
         browser_extension_used,
+        start_from_browser,
+        were_lost,
     } = patch;
     welcome_done.is_none()
         && download_schedule.is_none()
@@ -1052,6 +1054,8 @@ pub fn is_empty(patch: &SettingsPatch) -> bool {
         && slow_mode_speed.is_none()
         && speed_unit.is_none()
         && browser_extension_used.is_none()
+        && start_from_browser.is_none()
+        && were_lost.is_none()
 }
 
 #[cfg(test)]

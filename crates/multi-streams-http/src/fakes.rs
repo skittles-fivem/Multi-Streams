@@ -52,6 +52,10 @@ struct Script {
     /// Asked for once each, in place of fetching a block.
     failures: Vec<HostAction>,
     said: Vec<String>,
+    /// The links looked at, with whether a sign-in came along.
+    looked_at: Vec<(String, bool)>,
+    /// Looks at links never end.
+    stalls: bool,
 }
 
 impl Default for Script {
@@ -62,6 +66,8 @@ impl Default for Script {
             blocks_left: None,
             failures: Vec::new(),
             said: Vec::new(),
+            looked_at: Vec::new(),
+            stalls: false,
         }
     }
 }
@@ -92,6 +98,16 @@ impl FakeHttp {
         std::mem::take(&mut lock(&self.0).said)
     }
 
+    /// Which links were looked at since the last time, and whether each came with a sign-in.
+    pub fn take_looks(&self) -> Vec<(String, bool)> {
+        std::mem::take(&mut lock(&self.0).looked_at)
+    }
+
+    /// Has no look at a link that begins from now on ever come to an end.
+    pub fn stall_looks(&self, on: bool) {
+        lock(&self.0).stalls = on;
+    }
+
     fn say(&self, call: impl Into<String>) {
         lock(&self.0).said.push(call.into());
     }
@@ -99,7 +115,14 @@ impl FakeHttp {
 
 impl Http for FakeHttp {
     fn probe(&self, link: LinkRequest) -> BoxFuture<'static, Result<Probe, Error>> {
-        let found = lock(&self.0).probes.get(&link.url).cloned();
+        let mut script = lock(&self.0);
+        let look = (link.url.clone(), link.browser.is_some());
+        script.looked_at.push(look);
+        let found = script.probes.get(&link.url).cloned();
+        if script.stalls {
+            return Box::pin(std::future::pending());
+        }
+        drop(script);
         let found = found.unwrap_or_else(|| Err(Error::http_status(404)));
         Box::pin(std::future::ready(found))
     }

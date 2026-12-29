@@ -8,8 +8,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use multi_streams_app::app::{Mailbox, Plan, run, say_why, trial_folder};
+use multi_streams_app::app::{Mailbox, Plan, run, say_why, trial_folder, trial_port};
 use multi_streams_app::desk::{Entry, Parts, Registration};
+use multi_streams_app::extension;
 use multi_streams_app::sys::{Folders, has_24_hours};
 use multi_streams_engine::{Engine, EngineParts, data_folder};
 use multi_streams_types::clock::SystemClock;
@@ -45,6 +46,7 @@ fn start() -> Result<(), Error> {
         .ok_or_else(|| Error::other("Windows didn’t say where your folders are."))?;
     let trial = trial_folder(&arguments)?;
     let is_trial = trial.is_some();
+    let trial_port = trial_port(&arguments)?;
     let identity = if is_trial {
         // Its notifications and tray icon can't be taken for the app's own.
         AppIdentity {
@@ -65,12 +67,20 @@ fn start() -> Result<(), Error> {
     let windows = Arc::new(WindowsShell::new(identity.clone(), mailbox.listener())?);
     let shell: Arc<dyn Shell> = windows.clone();
     let zone: Arc<dyn TimeZone + Send + Sync> = Arc::new(LocalZone);
-    let engine = Engine::start(EngineParts::system(
+    let mut parts = EngineParts::system(
         data.clone(),
         folders.downloads.clone(),
         shell.clone(),
         zone.clone(),
-    )?)?;
+    )?;
+    if is_trial {
+        parts.browser_ports = trial_port.into_iter().collect();
+    }
+    let engine = Engine::start(parts)?;
+    let extension_folder = extension::folder_in(&data);
+    let old_extension = extension_folder.clone();
+    // Beside the start, which doesn't need it. If it fails the one that is there still works.
+    std::thread::spawn(move || extension::update(&old_extension));
     let program = std::env::current_exe().map_err(|error| Error::from_disk(&error))?;
     let parts = Parts {
         engine,
@@ -91,6 +101,7 @@ fn start() -> Result<(), Error> {
                 program,
             }) as Arc<dyn Registration>
         }),
+        extension_folder,
         contrast: multi_streams_app::sys::contrast,
         version: env!("CARGO_PKG_VERSION").to_owned(),
         probe_after: PROBE_AFTER,

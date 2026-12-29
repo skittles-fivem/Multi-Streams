@@ -2,6 +2,8 @@
 //! networks, store and disk, and at the end the program itself. The servers are on 127.0.0.1, so
 //! nothing here shows that a connection stays on its network.
 
+#[path = "real/browser.rs"]
+mod browser;
 mod support;
 #[path = "real/uploads.rs"]
 mod uploads;
@@ -16,14 +18,14 @@ use multi_streams_engine::{Engine, EngineParts, EngineTimings};
 use multi_streams_testkit::folder::{TestFolder, names_in};
 use multi_streams_testkit::server::{Server, first_difference};
 use multi_streams_types::engine::{
-    Command, EngineHandle, EventStream, LinkRequest, Mirror, Snapshot,
+    Command, EngineHandle, EventStream, LinkId, LinkRequest, Mirror, Snapshot,
 };
 use multi_streams_types::fakes::{FakeShell, check};
 use multi_streams_types::ids::DownloadId;
 use multi_streams_types::settings::SettingsPatch;
 use multi_streams_types::state::{
-    Applied, Download, DownloadSchedule, DownloadStatus, HttpSource, StartRequest, StartSource,
-    Streams, Transfer,
+    Applied, Download, DownloadSchedule, DownloadStatus, HttpSource, Probe, StartRequest,
+    StartSource, Streams, Transfer,
 };
 use multi_streams_windows::{LocalZone, STARTED_BY_WINDOWS};
 use support::win::{end_session, fail_quietly};
@@ -71,6 +73,12 @@ impl Run {
     }
 
     fn timed(folder: &Path, change: impl FnOnce(&mut EngineTimings)) -> Self {
+        // The user's browser must not find it.
+        Self::reached(folder, Vec::new(), change)
+    }
+
+    /// With the ports where a browser reaches it.
+    fn reached(folder: &Path, ports: Vec<u16>, change: impl FnOnce(&mut EngineTimings)) -> Self {
         let out = folder.join("out");
         std::fs::create_dir_all(&out).unwrap();
         let shell = Arc::new(FakeShell::default());
@@ -78,6 +86,7 @@ impl Run {
         let parts = EngineParts::system(data(folder), out.clone(), shell.clone(), zone);
         let mut parts = parts.unwrap();
         change(&mut parts.timings);
+        parts.browser_ports = ports;
         let engine = Engine::start(parts).unwrap();
         let mut run = Self {
             events: engine.events(),
@@ -132,6 +141,13 @@ impl Run {
         told.collect()
     }
 
+    fn told_names(&self) -> Vec<String> {
+        let state = self.state();
+        let live = state.downloads.iter().map(|held| &held.info);
+        let all = live.chain(state.history.iter().map(|held| &held.info));
+        all.map(|info| info.file_name.clone()).collect()
+    }
+
     fn done(&self, command: Command) {
         wait(self.engine.send(command)).unwrap();
     }
@@ -147,6 +163,10 @@ impl Run {
             browser: None,
         };
         let probe = wait(self.engine.probe(link)).unwrap().probe;
+        self.start_found(probe, picked, None)
+    }
+
+    fn start_found(&mut self, probe: Probe, picked: Streams, link: Option<LinkId>) -> DownloadId {
         let present = self.state().networks.found.clone().unwrap();
         let network = present.first().expect("this PC has no network");
         let request = StartRequest {
@@ -163,8 +183,11 @@ impl Run {
                 browser: None,
             }),
         };
-        let id = wait(self.engine.start(request, None)).unwrap();
-        self.until("a new download", |state| state.download(id).is_some());
+        let id = wait(self.engine.start(request, link)).unwrap();
+        self.until("a new download", |state| {
+            let mut past = state.history.iter();
+            state.download(id).is_some() || past.any(|held| held.info.id == id)
+        });
         id
     }
 
