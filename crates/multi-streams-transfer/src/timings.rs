@@ -11,6 +11,9 @@ pub struct TransferTimings {
     pub stall: Duration,
     /// Nothing arrived yet, while others get data: the connection is replaced.
     pub silent: Duration,
+    /// The same where the user picked the count. With so many streams a server can be slow to
+    /// answer each, and the pick is worth the wait. Shorter than `stall`.
+    pub patient: Duration,
     /// A stream this young isn't judged slow.
     pub warm_up: Duration,
     /// Slow for this long: the connection is replaced.
@@ -29,6 +32,7 @@ impl Default for TransferTimings {
             connect: Duration::from_secs(10),
             stall: Duration::from_secs(20),
             silent: Duration::from_secs(5),
+            patient: Duration::from_secs(18),
             warm_up: Duration::from_secs(5),
             slow: Duration::from_secs(10),
             hedge: Duration::from_secs(2),

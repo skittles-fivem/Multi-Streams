@@ -54,6 +54,13 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
 const SLOW_RATIO: f64 = 0.1;
 /// Past this, reconnecting doesn't help a block, and it is left to finish.
 const MAX_REFRESHES_PER_BLOCK: u32 = 2;
+/// So many requests served pay for one refusal that closes no stream of a picked count: a server
+/// that turns away one now and then isn't limiting connections. One that is refuses far more often.
+const SERVED_PER_PARDON: u32 = 20;
+/// The most a network can have saved up, in refusals.
+const MOST_PARDONS: u32 = 4;
+/// Refusals that change nothing are still logged this often.
+const NOTE_EVERY: Duration = Duration::from_secs(60);
 
 /// Fresh links, for a protocol that has them. Called on the engine's thread.
 pub trait Links {
@@ -125,6 +132,11 @@ pub struct Downloader<L> {
     alive_at: BTreeMap<NetworkId, Instant>,
     /// Until when the server wants no new request over a network.
     holds: BTreeMap<NetworkId, Hold>,
+    /// Requests each network was served, as far as they still count toward a pardon.
+    served_requests: BTreeMap<NetworkId, u32>,
+    /// Why each network's requests were turned away, and how often, since the log last said so.
+    turned_away: BTreeMap<NetworkId, BTreeMap<String, u32>>,
+    noted_at: BTreeMap<NetworkId, Instant>,
     /// It asked the manager to fail the download, which will stop it.
     given_up: bool,
     next_stream: u32,
@@ -167,6 +179,8 @@ struct Runner {
     served: bool,
     /// How often in a row it got no answer while others got data.
     silences: u32,
+    /// How often in a row the server refused it.
+    refusals: u32,
     /// Leaves the list once its worker has ended.
     retiring: bool,
 }
@@ -350,6 +364,9 @@ impl<L: Links> Downloader<L> {
             were_on: BTreeSet::new(),
             alive_at: BTreeMap::new(),
             holds: BTreeMap::new(),
+            served_requests: BTreeMap::new(),
+            turned_away: BTreeMap::new(),
+            noted_at: BTreeMap::new(),
             given_up: false,
             next_stream: 0,
             next_attempt: 0,
@@ -771,6 +788,7 @@ impl<L: Links> Downloader<L> {
                 refused: false,
                 served: false,
                 silences: 0,
+                refusals: 0,
                 retiring: false,
             };
             self.runners.insert(id, runner);
@@ -905,12 +923,43 @@ impl<L: Links> Downloader<L> {
         if !self.can_split(cx.download) {
             return Vec::new();
         }
-        self.controller.tick(&Snapshot {
+        let before: Vec<u32> = (networks.iter())
+            .map(|network| self.controller.limit(&network.id))
+            .collect();
+        let actions = self.controller.tick(&Snapshot {
             now,
             networks: &networks,
             spare_work,
             disk: Some(self.disk.snapshot()),
-        })
+        });
+        for (network, before) in networks.iter().zip(before) {
+            self.note(network, before, cx);
+        }
+        actions
+    }
+
+    /// Has the log say when a network's limit moved and why, and now and then what was refused.
+    fn note(&mut self, network: &NetworkSnapshot, before: u32, cx: &mut TransferCx) {
+        let id = &network.id;
+        let limit = self.controller.limit(id);
+        let noted_at = *self.noted_at.entry(id.clone()).or_insert(cx.now);
+        let is_due = cx.now.saturating_duration_since(noted_at) >= NOTE_EVERY;
+        if limit == before && !(is_due && self.turned_away.contains_key(id)) {
+            return;
+        }
+        let reasons = self.turned_away.remove(id).unwrap_or_default();
+        let reasons: Vec<_> = (reasons.iter())
+            .map(|(reason, count)| format!("{count} x {reason}"))
+            .collect();
+        let reasons = match reasons.is_empty() {
+            true => "nothing refused".to_owned(),
+            false => reasons.join(", "),
+        };
+        let streams = network.streams;
+        cx.ask(HostAction::Note {
+            text: format!("{id}: at most {limit} streams, was {before}, ran {streams}; {reasons}"),
+        });
+        self.noted_at.insert(id.clone(), cx.now);
     }
 
     fn millis(&self, at: Instant) -> Millis {
@@ -939,6 +988,7 @@ impl<L: Links> Downloader<L> {
         if !self.can_split(cx.download) {
             return;
         }
+        let patience = self.patience();
         let mut unreachable = false;
         for id in self.busy() {
             let runner = &self.runners[&id];
@@ -976,7 +1026,7 @@ impl<L: Links> Downloader<L> {
             }
             let primary = view.kind == AttemptKind::Primary;
             let silent = view.network_received == 0
-                && cx.now.saturating_duration_since(view.started_at) >= self.tools.timings.silent
+                && cx.now.saturating_duration_since(view.started_at) >= patience
                 // Until something has come in, a quiet server is only a slow one.
                 && (parts(cx.download).blocks.iter())
                     .any(|other| other.index != block && other.downloaded() > 0);
@@ -990,6 +1040,8 @@ impl<L: Links> Downloader<L> {
                     {
                         attempt.was_silent = true;
                         runner.silences += 1;
+                        let reasons = self.turned_away.entry(network.clone()).or_default();
+                        *reasons.entry("no answer".to_owned()).or_default() += 1;
                     }
                     if !runner.answered || runner.silences > 1 {
                         runner.refused = true;
@@ -1051,10 +1103,18 @@ impl<L: Links> Downloader<L> {
         cx.now.saturating_duration_since(since) >= timings.slow
     }
 
+    /// How long a server may take to answer while others get data.
+    fn patience(&self) -> Duration {
+        match self.streams {
+            Streams::Auto => self.tools.timings.silent,
+            Streams::Fixed(_) => self.tools.timings.patient,
+        }
+    }
+
     /// If a network in use has received nothing for a while, it can't reach the server.
     fn mark_unreachable(&mut self, id: &NetworkId, cx: &mut TransferCx) -> bool {
         let alive_at = self.alive_at.get(id).copied().unwrap_or(self.epoch);
-        if cx.now.saturating_duration_since(alive_at) < self.tools.timings.silent {
+        if cx.now.saturating_duration_since(alive_at) < self.patience() {
             return false;
         }
         let mut networks = cx.download.info.networks.iter_mut();
@@ -1358,6 +1418,7 @@ impl<L: Links> Downloader<L> {
             runner.answered = true;
             runner.served = true;
             runner.silences = 0;
+            runner.refusals = 0;
             if is_first
                 && let Some(hold) = self.holds.get_mut(&network)
                 && !hold.is_for_all()
@@ -1637,6 +1698,9 @@ impl<L: Links> Downloader<L> {
         runner.strikes = 0;
         runner.busy_since = None;
         let network = runner.network.clone();
+        let served = self.served_requests.entry(network.clone());
+        let served = served.or_insert(SERVED_PER_PARDON);
+        *served = (*served + 1).min(MOST_PARDONS * SERVED_PER_PARDON);
         let Some(attempt) = &runner.attempt else {
             return;
         };
@@ -1819,7 +1883,20 @@ impl<L: Links> Downloader<L> {
         }
         runner.failures += 1;
         if refusal.crowded {
-            runner.refused = true;
+            runner.refusals += 1;
+            // Once, of a stream it has served, with no word of how long to stay away.
+            let is_slight = runner.answered
+                && runner.refusals == 1
+                && !matches!(refusal.busy, Some(Some(_)))
+                && self.streams.picked().is_some();
+            let served = self.served_requests.get_mut(network);
+            let paid = served.filter(|served| is_slight && **served >= SERVED_PER_PARDON);
+            match paid {
+                Some(served) => *served -= SERVED_PER_PARDON,
+                None => runner.refused = true,
+            }
+            let reasons = self.turned_away.entry(network.clone()).or_default();
+            *reasons.entry(refusal.error.to_string()).or_default() += 1;
         }
         let waiting_out = refusal.busy.is_some() && {
             let since = *runner.busy_since.get_or_insert(cx.now);

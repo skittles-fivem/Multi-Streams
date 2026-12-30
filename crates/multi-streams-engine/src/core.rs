@@ -731,6 +731,7 @@ impl Core {
                     (self.ask_reconcile)(id, run);
                 }
                 HostAction::RefreshLink { refused } => self.refresh_link(id, run, refused),
+                HostAction::Note { text } => self.log(format!("Download {id}: {text}")),
                 // Only uploads ask for these.
                 HostAction::Save { ticket } => self.save_for(id, run, ticket),
                 HostAction::Ask { question } => self.ask(id, question),

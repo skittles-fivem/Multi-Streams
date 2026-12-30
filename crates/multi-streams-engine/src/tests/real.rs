@@ -315,7 +315,8 @@ fn a_download_that_was_just_paused_shows_no_speed() {
             if out.write_all(piece).is_err() {
                 return;
             }
-            sleep(Duration::from_millis(2));
+            // Slow enough that it isn't all in before the last round.
+            sleep(Duration::from_millis(8));
         }
     });
     let mut rig = Rig::new();

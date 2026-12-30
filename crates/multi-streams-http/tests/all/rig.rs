@@ -59,6 +59,7 @@ pub fn quick() -> TransferTimings {
         connect: ms(5_000),
         stall: ms(1_500),
         silent: ms(600_000),
+        patient: ms(600_000),
         warm_up: ms(600_000),
         slow: ms(600_000),
         hedge: ms(600_000),
@@ -300,7 +301,7 @@ impl Rig {
         }
         for action in std::mem::take(&mut self.outbox.actions) {
             match action {
-                HostAction::Changed => {}
+                HostAction::Changed | HostAction::Note { .. } => {}
                 HostAction::Reconcile => self.call(|transfer, cx| transfer.reconcile(cx)),
                 HostAction::FailDownload { error, discard } => self.fail(error, discard),
                 HostAction::FailNetwork { network, error } => {

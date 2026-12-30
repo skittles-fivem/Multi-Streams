@@ -103,6 +103,7 @@ fn splitting() -> (Origin, Setup) {
     let origin = Origin::new(5 * MIB as usize).rate(RATE * 4);
     let mut timings = quick();
     timings.silent = ms(1_000);
+    timings.patient = timings.silent;
     let setup = Setup {
         block: MIB,
         streams: Streams::fixed(4).unwrap(),
@@ -264,6 +265,7 @@ fn a_connection_that_is_never_answered_is_replaced_before_it_times_out() {
     let mut setup = Setup::default();
     setup.timings.stall = ms(30_000);
     setup.timings.silent = ms(700);
+    setup.timings.patient = ms(700);
     let mut rig = Rig::new(&origin, setup);
     let began = std::time::Instant::now();
     rig.complete(&origin);

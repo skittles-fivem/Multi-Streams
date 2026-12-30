@@ -13,7 +13,8 @@
 //!   many more, and so on back up to the limit: a server that was only briefly unwell has all its
 //!   streams back within half a minute. If it refuses the ones that were tried, it is left alone
 //!   for twice as long and then tried with half as many: one that meant it soon costs one refused
-//!   request each [`LONGEST_RECOVER_MS`]. Only the streams refused count against it: one that
+//!   request each [`LONGEST_RECOVER_MS`]. A trial of many streams survives a few refusals, under a
+//!   quarter of those tried. Only the streams refused count against it: one that
 //!   failed some other way, or hasn't been answered yet, isn't a refusal.
 //! - A server that refuses while sending nothing isn't limiting connections: it is busy, or the
 //!   link has expired or been denied. That is waited out or reported elsewhere, and the count
@@ -179,7 +180,7 @@ impl DiskWatch {
 #[derive(Debug, Clone, Copy)]
 struct Ceiling {
     limit: u32,
-    /// When it last changed, or was last confirmed by a refusal.
+    /// When it was last raised, or a trial refused.
     since: Millis,
     /// How long it holds from then.
     wait: Millis,
@@ -187,6 +188,8 @@ struct Ceiling {
     step: u32,
     /// It was raised, and whether the server goes along isn't known yet.
     is_trial: bool,
+    /// Streams refused since it was raised.
+    refused: u32,
 }
 
 /// Sizes the networks of one download. Each download has its own, kept while it is paused; a new
@@ -297,23 +300,39 @@ impl ConcurrencyController {
             let limit = ceiling
                 .map_or(left, |ceiling| ceiling.limit.min(left))
                 .max(1);
-            let (wait, step) = match ceiling {
+            let refused = network
+                .refused
+                .saturating_add(ceiling.map_or(0, |ceiling| ceiling.refused));
+            // A server that means it refuses most of those that were tried. One that turns away a
+            // request now and then would else fail every trial of many streams.
+            let is_trial = ceiling.is_some_and(|ceiling| {
+                ceiling.is_trial && refused.saturating_mul(4) < ceiling.step
+            });
+            let (since, wait, step) = match ceiling {
+                Some(ceiling) if is_trial => (ceiling.since, ceiling.wait, ceiling.step),
                 Some(ceiling) if ceiling.is_trial => (
+                    now,
                     ceiling.wait.saturating_mul(2).min(LONGEST_RECOVER_MS),
                     ceiling.step / 2,
                 ),
-                // More of the same.
-                Some(ceiling) => (ceiling.wait, ceiling.step.min(limit.div_ceil(2))),
-                None => (RECOVER_MS, limit.div_ceil(2)),
+                // More of the same. The wait goes on: started over each time, it would never end at
+                // a server that turns away one now and then, and each would cost a stream for good.
+                Some(ceiling) => (
+                    ceiling.since,
+                    ceiling.wait,
+                    ceiling.step.min(limit.div_ceil(2)),
+                ),
+                None => (now, RECOVER_MS, limit.div_ceil(2)),
             };
             self.ceilings.insert(
                 network.id.clone(),
                 Ceiling {
                     limit,
-                    since: now,
+                    since,
                     wait,
                     step: step.max(1),
-                    is_trial: false,
+                    is_trial,
+                    refused: if is_trial { refused } else { 0 },
                 },
             );
             return;
@@ -327,10 +346,21 @@ impl ConcurrencyController {
         }
         // Below it, or with streams that are still waiting for an answer, nothing is known of how
         // the server takes this many.
-        if now.saturating_sub(ceiling.since) < ceiling.wait
+        // A server that means it refuses a trial at once, so that one is judged soon however long
+        // the wait for it was.
+        let wait = match ceiling.is_trial {
+            true => RECOVER_MS,
+            false => ceiling.wait,
+        };
+        if now.saturating_sub(ceiling.since) < wait
             || network.streams < ceiling.limit
             || !mostly_answered(network)
         {
+            return;
+        }
+        // The old ones must not answer for the ones that were added.
+        let unanswered = network.streams.saturating_sub(network.answered);
+        if ceiling.is_trial && unanswered.saturating_mul(4) > ceiling.step {
             return;
         }
         if ceiling.limit >= self.max_per_network {
@@ -347,6 +377,7 @@ impl ConcurrencyController {
             .min(self.max_per_network);
         ceiling.since = now;
         ceiling.is_trial = true;
+        ceiling.refused = 0;
         self.ceilings.insert(network.id.clone(), ceiling);
     }
 
@@ -683,6 +714,75 @@ mod tests {
     }
 
     #[test]
+    fn a_count_comes_back_though_a_request_is_still_refused_now_and_then() {
+        // The server took only 40 for a while, long enough for the wait to have grown to its
+        // longest. Now it takes them all, but turns away some 3 requests a minute.
+        for seed in 1..=20 {
+            let mut random = Random(seed);
+            let (mut controller, mut streams) = (picked(128), 128_u32);
+            let mut counts = Vec::new();
+            for now in (0..1_800_000).step_by(LOOK_MS as usize) {
+                let refused = if now < 300_000 {
+                    streams.saturating_sub(40)
+                } else {
+                    u32::from(random.within(1, 40) == 1)
+                };
+                let networks = [refusing("a", streams, streams - refused, refused)];
+                for action in look(&mut controller, now, &networks) {
+                    match action {
+                        Action::Add { count, .. } => streams += count,
+                        Action::Retire { count, .. } => streams -= count,
+                    }
+                }
+                counts.push(streams);
+            }
+            // From five minutes after that on.
+            let after = &counts[(600_000 / LOOK_MS) as usize..];
+            let mean = after.iter().sum::<u32>() / after.len() as u32;
+            assert!(mean >= 115, "{seed}: {mean}, last {:?}", counts.last());
+        }
+    }
+
+    /// A pick of 128 for half an hour at a server that takes `most` streams and turns away some
+    /// `each_minute` requests besides: the mean count, and how many it refused.
+    fn half_an_hour(seed: u64, most: u32, each_minute: u64) -> (u32, u32) {
+        let mut random = Random(seed);
+        let (mut controller, mut streams) = (picked(128), 128_u32);
+        let (mut sum, mut looks, mut all_refused) = (0, 0, 0);
+        for now in (0..1_800_000).step_by(LOOK_MS as usize) {
+            let stray = random.within(1, 60_000 / LOOK_MS) <= each_minute;
+            let refused = (streams.saturating_sub(most) + u32::from(stray)).min(streams);
+            let networks = [refusing("a", streams, streams - refused, refused)];
+            for action in look(&mut controller, now, &networks) {
+                match action {
+                    Action::Add { count, .. } => streams += count,
+                    Action::Retire { count, .. } => streams -= count,
+                }
+            }
+            (sum, looks, all_refused) = (sum + streams, looks + 1, all_refused + refused);
+        }
+        (sum / looks, all_refused)
+    }
+
+    #[test]
+    fn a_pick_is_kept_at_a_server_that_turns_away_many_requests_a_minute() {
+        for each_minute in [3, 13, 24] {
+            for seed in 1..=20 {
+                let (mean, _) = half_an_hour(seed, 128, each_minute);
+                assert!(mean >= 115, "{each_minute} a minute, {seed}: {mean}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_server_that_takes_only_so_many_is_not_hammered() {
+        let (mean, refused) = half_an_hour(1, 40, 0);
+        assert!((38..=42).contains(&mean), "{mean}");
+        // The 88 at the start, the first trials, and then one a minute.
+        assert!(refused <= 88 + 60 + 30, "{refused}");
+    }
+
+    #[test]
     fn a_trial_is_only_judged_once_its_streams_were_allowed_to_ask() {
         let mut controller = picked(128);
         let held = |streams, answered| NetworkSnapshot {
@@ -706,6 +806,23 @@ mod tests {
         assert_eq!(
             look(&mut controller, next, &[network("a", 100)]),
             [add("a", 25)]
+        );
+    }
+
+    #[test]
+    fn a_trial_waits_for_the_answers_to_the_streams_it_added() {
+        let mut controller = picked(128);
+        look(&mut controller, 0, &[refusing("a", 128, 40, 88)]);
+        assert_eq!(
+            look(&mut controller, RECOVER_MS, &[network("a", 40)]),
+            [add("a", 20)]
+        );
+        // The step is 20. Most of all streams are answered, but not most of those.
+        let late = 4 * RECOVER_MS;
+        assert_eq!(look(&mut controller, late, &[answered("a", 60, 50)]), []);
+        assert_eq!(
+            look(&mut controller, late, &[answered("a", 60, 56)]),
+            [add("a", 40)]
         );
     }
 

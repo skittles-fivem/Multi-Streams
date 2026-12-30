@@ -244,6 +244,8 @@ pub enum HostAction {
     /// The server refused this link. The manager looks for a fresh one and gives the answer to the
     /// transfer, by a method of its kind. Asked once for a link; the refused streams wait.
     RefreshLink { refused: String },
+    /// For the log.
+    Note { text: String },
 
     // From uploads only.
     /// Save the record as it is now, forced to the disk, and hand this back with the result. The
@@ -291,6 +293,7 @@ impl fmt::Debug for HostAction {
                 .field("error", error)
                 .finish(),
             Self::RefreshLink { refused: _ } => f.write_str("RefreshLink(..)"),
+            Self::Note { text } => f.debug_tuple("Note").field(text).finish(),
             Self::Save { ticket } => f.debug_tuple("Save").field(&ticket.0).finish(),
             Self::Ask { question } => f.debug_tuple("Ask").field(question).finish(),
             Self::GiveBackPlace { reason } => f.debug_tuple("GiveBackPlace").field(reason).finish(),

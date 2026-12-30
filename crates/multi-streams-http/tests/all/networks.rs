@@ -84,6 +84,7 @@ fn a_network_that_drops_is_waited_for_and_never_fails_the_download() {
     let origin = Origin::new(4 * MIB as usize).shared_rate(4 * MIB);
     let mut setup = Setup::default();
     setup.timings.silent = ms(400);
+    setup.timings.patient = ms(400);
     setup.streams = Streams::fixed(4).unwrap();
     let mut rig = Rig::new(&origin, setup);
     let wifi = NetworkId::from("Wi-Fi");

@@ -74,6 +74,7 @@ fn a_server_with_room_for_four_ends_up_with_four() {
         let mut setup = auto();
         setup.timings.stall = ms(20_000);
         setup.timings.silent = ms(800);
+        setup.timings.patient = ms(800);
         let mut rig = Rig::new(&origin, setup);
         rig.start();
         let mut last = 0;

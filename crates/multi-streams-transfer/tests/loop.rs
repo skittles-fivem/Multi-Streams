@@ -65,6 +65,8 @@ enum Fault {
     Crowded(Option<Duration>),
     /// It never answers.
     Silent,
+    /// It takes this long to answer.
+    Late(Duration),
     /// So many bytes a second.
     Slow(u64),
 }
@@ -187,6 +189,7 @@ impl Session for MemorySession {
                     return Err(SessionError::Final(broken(ErrorKind::RemoteDenied)));
                 }
                 Some(Fault::Silent) => std::future::pending().await,
+                Some(Fault::Late(wait)) => tokio::time::sleep(wait).await,
                 Some(Fault::Crowded(retry_after)) => {
                     return Err(SessionError::Refused {
                         error: broken(ErrorKind::Other),
@@ -266,8 +269,10 @@ impl Storage for Disk {
             let _turn = self.turn.lock().unwrap();
             std::thread::sleep(Duration::from_secs_f64(data.len() as f64 / rate as f64));
         }
-        if let Some(error) = self.failure.lock().unwrap().clone() {
-            return Err(error);
+        // Held until the write is counted: once a test has set it, no write is still under way.
+        let failure = self.failure.lock().unwrap();
+        if let Some(error) = &*failure {
+            return Err(error.clone());
         }
         let from = offset as usize;
         self.data.lock().unwrap()[from..from + data.len()].copy_from_slice(data);
@@ -323,6 +328,7 @@ struct Setup {
     splittable: bool,
     hedge: Duration,
     silent: Duration,
+    patient: Duration,
 }
 
 impl Default for Setup {
@@ -334,6 +340,7 @@ impl Default for Setup {
             splittable: true,
             hedge: PATIENCE,
             silent: PATIENCE,
+            patient: PATIENCE,
         }
     }
 }
@@ -359,6 +366,7 @@ impl Rig {
             handle: runtime().handle().clone(),
             timings: TransferTimings {
                 silent: setup.silent,
+                patient: setup.patient,
                 warm_up: PATIENCE,
                 hedge: setup.hedge,
                 retry: ms(10),
@@ -819,6 +827,89 @@ fn a_server_that_tells_everybody_to_wait_is_left_alone() {
 }
 
 #[test]
+fn a_pick_is_kept_at_a_server_that_is_slow_to_answer() {
+    let memory = Memory {
+        rate: Some(256 * KIB),
+        ..Memory::new(64 * MIB)
+    };
+    // The first ones at once, so that there is something to be slower than.
+    let mut asked = 0;
+    let memory = memory.faulty(move |_| {
+        asked += 1;
+        (asked > 4).then_some(Fault::Late(ms(900)))
+    });
+    let setup = Setup {
+        block: 128 * KIB,
+        streams: Streams::fixed(16).unwrap(),
+        silent: ms(300),
+        patient: ms(3_000),
+        ..Setup::default()
+    };
+    let mut rig = Rig::new(memory, setup);
+    rig.start(1);
+    rig.until(|rig| rig.download.info.bytes_downloaded > 12 * MIB);
+    assert_eq!(rig.state().streams.len(), 16);
+    assert_eq!(rig.download.info.networks[0].retries, 0);
+    rig.stop(Stop::Paused);
+    rig.wind_down();
+}
+
+#[test]
+fn a_pick_is_kept_at_a_server_that_refuses_a_request_now_and_then() {
+    let memory = Memory {
+        rate: Some(256 * KIB),
+        ..Memory::new(64 * MIB)
+    };
+    // One in 50, whoever asks. It takes the same stream again a moment later.
+    let mut asked = 0;
+    let memory = memory.faulty(move |_| {
+        asked += 1;
+        (asked % 50 == 0).then_some(Fault::Crowded(None))
+    });
+    let setup = Setup {
+        block: 128 * KIB,
+        streams: Streams::fixed(32).unwrap(),
+        ..Setup::default()
+    };
+    let mut rig = Rig::new(memory, setup);
+    rig.start(1);
+    let fewest = std::cell::Cell::new(usize::MAX);
+    rig.until(|rig| {
+        fewest.set(fewest.get().min(rig.state().streams.len()));
+        rig.download.info.bytes_downloaded > 40 * MIB
+    });
+    assert!(rig.download.info.networks[0].retries >= 5);
+    assert!(fewest.get() >= 30, "{}", fewest.get());
+    rig.stop(Stop::Paused);
+    rig.wind_down();
+}
+
+#[test]
+fn a_pick_still_yields_to_a_server_that_takes_fewer() {
+    let memory = Memory {
+        rate: Some(256 * KIB),
+        ..Memory::new(64 * MIB)
+    };
+    *memory.places.lock().unwrap() = Some((16, Fault::Crowded(None)));
+    let setup = Setup {
+        block: 128 * KIB,
+        streams: Streams::fixed(32).unwrap(),
+        ..Setup::default()
+    };
+    let mut rig = Rig::new(memory, setup);
+    rig.start(1);
+    rig.until(|rig| rig.download.info.bytes_downloaded > 4 * MIB);
+    assert!(rig.state().streams.len() <= 18);
+    let before = rig.memory.turned_away.load(Ordering::SeqCst);
+    rig.until(|rig| rig.download.info.bytes_downloaded > 24 * MIB);
+    // Of some 160 requests: a pardon for every 20 served, and a trial now and then.
+    let turned_away = rig.memory.turned_away.load(Ordering::SeqCst) - before;
+    assert!(turned_away <= 40, "{turned_away}, {before} before");
+    rig.stop(Stop::Paused);
+    rig.wind_down();
+}
+
+#[test]
 fn streams_a_server_stops_answering_are_given_up() {
     let memory = Memory {
         rate: Some(256 * KIB),
@@ -828,6 +919,7 @@ fn streams_a_server_stops_answering_are_given_up() {
         block: 128 * KIB,
         streams: Streams::fixed(8).unwrap(),
         silent: ms(300),
+        patient: ms(600),
         ..Setup::default()
     };
     let mut rig = Rig::new(memory, setup);
